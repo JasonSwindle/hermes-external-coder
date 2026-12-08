@@ -92,7 +92,7 @@ Every claim above can be checked against the code in this repository:
 | bridge is the only killer | `bridge.py` — `_spawn_default` sets `PI_TIMEOUT=0`; `_terminate` signals |
 | tools allowlisted by the service | `bridge.py` — `ALLOWED_TOOLS`, and `docker/pi-runner-service.yml` |
 | logging contract | `bridge.py` — `setup_logging`, `_PlainFormatter` |
-| engine container recipe | `docker/Dockerfile`, following `https://docs.pi.dev/latest/containerization` |
+| engine container recipe | `docker/Dockerfile`, following the pi containerization guide[100] |
 | exit codes | `caller.py` — `request()` |
 
 Two claims are marked **unverified** because nothing in this repository can back them: that a git-backed project works through this path, and that two jobs run correctly at once. Neither has been exercised.
@@ -100,3 +100,7 @@ Two claims are marked **unverified** because nothing in this repository can back
 ## License
 
 Not yet chosen.
+
+## Sources
+
+[100] https://docs.pi.dev/latest/containerization — pi containerization guide
