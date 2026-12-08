@@ -14,16 +14,22 @@ RUN apt-get update \
 
 RUN npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.8.0
 
-# The bridge, the ledger and the house MQTT client, baked in rather than mounted.
-COPY bridge.py ledger.py house.py caller.py /opt/pi-runner/
-COPY mqtt/ /opt/data/plugins/mqtt/
-COPY pi-run /opt/pi-runner/pi-run
-RUN chmod 0755 /opt/pi-runner/pi-run
+# The package, the wrapper and the house MQTT client, baked in rather than mounted.
+COPY src/ /opt/pi-runner/src/
+COPY bin/ /opt/pi-runner/bin/
+COPY vendor/ /opt/pi-runner/vendor/
+# The wrapper stays at the path docker/pi-runner-service.yml names in PI_RUN; vendor/pi_run.py
+# is its source of truth in this repository.
+COPY vendor/pi_run.py /opt/pi-runner/pi_run.py
+RUN chmod 0755 /opt/pi-runner/pi_run.py /opt/pi-runner/vendor/pi_run.py /opt/pi-runner/bin/mqtt-req
+ENV PI_RUN=/opt/pi-runner/pi_run.py
 
+# Lets `python3 -m hermes_external_coder.bridge` resolve the package without an install.
+ENV PYTHONPATH=/opt/pi-runner/src
 # The wrapper's default binary path is the host's install; inside the image npm puts it here.
 ENV PI_BIN=/usr/local/bin/pi
 # The container runs as uid 1000, so its home must exist and belong to it before pi writes
 # its session store there.
 RUN mkdir -p /home/pi/.pi/agent && chown -R 1000:1000 /home/pi
 WORKDIR /work
-ENTRYPOINT ["python3", "/opt/pi-runner/bridge.py"]
+ENTRYPOINT ["python3", "-m", "hermes_external_coder.bridge"]

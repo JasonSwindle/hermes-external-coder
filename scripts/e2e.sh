@@ -10,12 +10,13 @@ export PI_RUNNER_WORK_ROOT=/tmp/pw PI_RUNNER_STATE_DIR=/tmp/ps4
 mkdir -p /tmp/pw /tmp/ps4
 
 PY=/tmp/t1/bin/python
-"$PY" -u bridge.py --no-sweep --force --log-level INFO > /tmp/bridge-e2e.log 2>&1 &
+export PYTHONPATH="$PWD/src"
+"$PY" -u -m hermes_external_coder.bridge --no-sweep --force --log-level INFO > /tmp/bridge-e2e.log 2>&1 &
 BR=$!
 sleep 3
 
 echo "=== refused job, no model call ==="
-timeout 30 "$PY" caller.py --project does-not-exist --task "x" --timeout 20
+timeout 30 "$PY" -m hermes_external_coder.caller --project does-not-exist --task "x" --timeout 20
 echo "caller rc=$?"
 
 echo "=== ledger ==="

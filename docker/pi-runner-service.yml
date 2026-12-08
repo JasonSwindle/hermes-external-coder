@@ -12,7 +12,7 @@
       MQTT_PORT: "1883"
       MQTT_USERNAME: ${MQTT_HERMES_USER}
       MQTT_PASSWORD: ${MQTT_HERMES_PASSWORD}
-      PI_RUN: /opt/pi-runner/pi-run
+      PI_RUN: /opt/pi-runner/pi_run.py
     command:
       - --work-root
       - /work

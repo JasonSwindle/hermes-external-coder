@@ -11,12 +11,27 @@ import importlib.util
 import os
 import sys
 import types
+from pathlib import Path
 
-DEFAULT_CLIENT_PATH = "/opt/data/plugins/mqtt/mqtt_client.py"
+# The client is vendored, so the default is resolved relative to this package: in the image
+# ``/opt/pi-runner/src/hermes_external_coder/house.py`` finds ``/opt/pi-runner/vendor/mqtt/``,
+# and a source checkout finds ``<repo>/vendor/mqtt/``. The old host plugin path is the last
+# fallback for a package installed away from its vendor directory.
+VENDOR_CLIENT_PATH = (Path(__file__).resolve().parents[2]
+                      / "vendor" / "mqtt" / "mqtt_client.py")
+LEGACY_CLIENT_PATH = "/opt/data/plugins/mqtt/mqtt_client.py"
+DEFAULT_CLIENT_PATH = str(VENDOR_CLIENT_PATH)
 
 
 def client_path() -> str:
-    return os.environ.get("PI_RUNNER_MQTT_CLIENT") or DEFAULT_CLIENT_PATH
+    override = os.environ.get("PI_RUNNER_MQTT_CLIENT")
+    if override:
+        return override
+    if VENDOR_CLIENT_PATH.is_file():
+        return str(VENDOR_CLIENT_PATH)
+    if os.path.isfile(LEGACY_CLIENT_PATH):
+        return LEGACY_CLIENT_PATH
+    return str(VENDOR_CLIENT_PATH)
 
 
 def load_client_module(path: str | None = None):

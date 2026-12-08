@@ -27,8 +27,8 @@ import traceback
 import uuid
 from dataclasses import dataclass, field
 
-import house
-import ledger as ledger_mod
+from . import house
+from . import ledger as ledger_mod
 
 JOB_TOPIC = "pi/jobs"
 RESULT_PREFIX = "pi/results/"

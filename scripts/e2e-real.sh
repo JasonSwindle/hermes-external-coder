@@ -10,12 +10,13 @@ mkdir -p /tmp/pw/demo /tmp/ps5
 [ -d /tmp/pw/demo/.git ] || (cd /tmp/pw/demo && git init -q && printf 'hello\n' > README.md)
 
 PY=/tmp/t1/bin/python
-"$PY" -u bridge.py --no-sweep --force --log-level INFO > /tmp/bridge-real.log 2>&1 &
+export PYTHONPATH="$PWD/src"
+"$PY" -u -m hermes_external_coder.bridge --no-sweep --force --log-level INFO > /tmp/bridge-real.log 2>&1 &
 BR=$!
 sleep 3
 
 echo "=== real job ==="
-timeout 260 "$PY" caller.py --project demo \
+timeout 260 "$PY" -m hermes_external_coder.caller --project demo \
   --task "Read README.md and reply with its single line of text, then stop." \
   --tools read --timeout 180 --max-cost 0.50
 echo "caller rc=$?"

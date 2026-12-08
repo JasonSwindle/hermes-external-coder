@@ -4,16 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import json
-import sys
 import time
 import uuid
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
-import bridge as bridge_mod  # noqa: E402
+from hermes_external_coder import bridge as bridge_mod
 
 STUB = Path(__file__).resolve().parent / "stubs" / "pi_run.py"
 

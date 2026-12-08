@@ -27,6 +27,21 @@ flowchart TB
 
 The caller subscribes to its result topic, waits for the subscription acknowledgement, then publishes. The bridge records the job, runs it, and answers on `pi/results/<job_id>` with a retained receipt the caller clears when it has read one.
 
+## Layout
+
+```text
+src/hermes_external_coder/   bridge.py  ledger.py  caller.py  house.py
+bin/mqtt-req                 script shim; resolves src/ and calls caller.main()
+vendor/                      third-party code, copied verbatim (see vendor/README.md)
+  pi-run
+  mqtt/mqtt_client.py  mqtt/mqtt_codec.py
+docker/                      Dockerfile and the compose service block
+tests/  scripts/  docs/
+pyproject.toml               package metadata; console script mqtt-req -> caller:main
+```
+
+`pip install -e .` gives the `mqtt-req` console script; `bin/mqtt-req` exists because the deployed container runs the package from `src/` without installing it. `pytest` run from the repository root needs no `PYTHONPATH`: the root `conftest.py` puts `src/` on `sys.path`.
+
 ## Contract
 
 Job, published to `pi/jobs`:
@@ -85,15 +100,15 @@ Every claim above can be checked against the code in this repository:
 
 | claim | where |
 |---|---|
-| job and receipt schema, reason enum | `bridge.py` — `INTAKE_REASONS`, `RUN_REASONS`, `handle_message` |
-| lease, attempts, dead-letter, spend counter | `ledger.py` |
-| pid-1 sweep guard | `bridge.py` — `sweep()`, and `tests/test_bridge.py::test_sweep_refuses_to_walk_from_pid1` |
-| stale lock sweep | `bridge.py` — `_sweep_stale_lock`, `tests/test_bridge.py::test_stale_lock_is_swept_and_fresh_is_kept` |
-| bridge is the only killer | `bridge.py` — `_spawn_default` sets `PI_TIMEOUT=0`; `_terminate` signals |
-| tools allowlisted by the service | `bridge.py` — `ALLOWED_TOOLS`, and `docker/pi-runner-service.yml` |
-| logging contract | `bridge.py` — `setup_logging`, `_PlainFormatter` |
+| job and receipt schema, reason enum | `src/hermes_external_coder/bridge.py` — `INTAKE_REASONS`, `RUN_REASONS`, `handle_message` |
+| lease, attempts, dead-letter, spend counter | `src/hermes_external_coder/ledger.py` |
+| pid-1 sweep guard | `src/hermes_external_coder/bridge.py` — `sweep()`, and `tests/test_bridge.py::test_sweep_refuses_to_walk_from_pid1` |
+| stale lock sweep | `src/hermes_external_coder/bridge.py` — `_sweep_stale_lock`, `tests/test_bridge.py::test_stale_lock_is_swept_and_fresh_is_kept` |
+| bridge is the only killer | `src/hermes_external_coder/bridge.py` — `_spawn_default` sets `PI_TIMEOUT=0`; `_terminate` signals |
+| tools allowlisted by the service | `src/hermes_external_coder/bridge.py` — `ALLOWED_TOOLS`, and `docker/pi-runner-service.yml` |
+| logging contract | `src/hermes_external_coder/bridge.py` — `setup_logging`, `_PlainFormatter` |
 | engine container recipe | `docker/Dockerfile`, following the pi containerization guide[100] |
-| exit codes | `caller.py` — `request()` |
+| exit codes | `src/hermes_external_coder/caller.py` — `request()` |
 
 Two claims are marked **unverified** because nothing in this repository can back them: that a git-backed project works through this path, and that two jobs run correctly at once. Neither has been exercised.
 

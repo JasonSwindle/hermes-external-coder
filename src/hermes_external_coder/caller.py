@@ -16,7 +16,7 @@ import sys
 import time
 import uuid
 
-import house
+from . import house
 
 JOB_TOPIC = "pi/jobs"
 RESULT_PREFIX = "pi/results/"
