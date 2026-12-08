@@ -1,0 +1,62 @@
+"""House MQTT plugin loader — import the plugin by path, never copy it.
+
+The client is clean-session only: it sets Clean Session/Clean Start
+unconditionally, cannot register a will, and refuses a CONNACK that reports a
+present session.  Nothing above this module may assume a durable subscription.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import sys
+import types
+
+DEFAULT_CLIENT_PATH = "/opt/data/plugins/mqtt/mqtt_client.py"
+
+
+def client_path() -> str:
+    return os.environ.get("PI_RUNNER_MQTT_CLIENT") or DEFAULT_CLIENT_PATH
+
+
+def load_client_module(path: str | None = None):
+    """Load the plugin module as a member of a synthetic package.
+
+    ``mqtt_client`` imports its sibling ``mqtt_codec`` relatively, so loading it as a bare
+    module raises "attempted relative import with no known parent package". A package whose
+    ``__path__`` is the plugin directory gives the sibling import something to resolve against.
+    """
+    path = os.path.abspath(path or client_path())
+    pkg_name = "pi_runner_house"
+    if pkg_name not in sys.modules:
+        pkg = types.ModuleType(pkg_name)
+        pkg.__path__ = [os.path.dirname(path)]
+        sys.modules[pkg_name] = pkg
+    full_name = f"{pkg_name}.mqtt_client"
+    existing = sys.modules.get(full_name)
+    if existing is not None and getattr(existing, "__file__", None) == path:
+        return existing
+    spec = importlib.util.spec_from_file_location(full_name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load MQTT client from {path!r}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[full_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+async def connect(host: str | None = None, port: int | None = None,
+                  *, protocol="3.1.1", timeout: float = 10.0):
+    """Open a clean-session connection to the house broker.
+
+    MQTT 3.1.1 is requested explicitly: the bridge and caller depend on QoS 0/1
+    and retain, not on protocol-5 features, so there is no reason to negotiate 5.
+    """
+    module = load_client_module()
+    host = host or os.environ.get("MQTT_HOST") or "127.0.0.1"
+    port = int(port or os.environ.get("MQTT_PORT") or 1883)
+    return await module.MqttSession.open(
+        host, port, timeout=timeout, protocol=protocol,
+        client_id=os.environ.get("PI_RUNNER_MQTT_CLIENT_ID") or "",
+        username=os.environ.get("MQTT_USERNAME") or "",
+        password=os.environ.get("MQTT_PASSWORD") or "")

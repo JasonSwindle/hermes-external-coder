@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+
+# Runtime state, never committed
+logs/
+state/
+*.log
+*.status.json
+*.run.json
+*.jsonl
+*.diag
+
+# Wrapper lock directory
+.pi-run.lock
