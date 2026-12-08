@@ -79,6 +79,24 @@ mqtt-req --project kanban/workspaces/example --task @.pi-task.md --tools read,ba
 - Scratch workspaces are deleted when their card completes, so run artifacts do not survive. Card-owned directories keep theirs.
 - Untested through this path: a **git-backed project** (every run so far had `vcs=none`), and **two jobs at once**.
 
+## Provenance
+
+Every claim above can be checked against the code in this repository:
+
+| claim | where |
+|---|---|
+| job and receipt schema, reason enum | `bridge.py` — `INTAKE_REASONS`, `RUN_REASONS`, `handle_message` |
+| lease, attempts, dead-letter, spend counter | `ledger.py` |
+| pid-1 sweep guard | `bridge.py` — `sweep()`, and `tests/test_bridge.py::test_sweep_refuses_to_walk_from_pid1` |
+| stale lock sweep | `bridge.py` — `_sweep_stale_lock`, `tests/test_bridge.py::test_stale_lock_is_swept_and_fresh_is_kept` |
+| bridge is the only killer | `bridge.py` — `_spawn_default` sets `PI_TIMEOUT=0`; `_terminate` signals |
+| tools allowlisted by the service | `bridge.py` — `ALLOWED_TOOLS`, and `docker/pi-runner-service.yml` |
+| logging contract | `bridge.py` — `setup_logging`, `_PlainFormatter` |
+| engine container recipe | `docker/Dockerfile`, following `https://docs.pi.dev/latest/containerization` |
+| exit codes | `caller.py` — `request()` |
+
+Two claims are marked **unverified** because nothing in this repository can back them: that a git-backed project works through this path, and that two jobs run correctly at once. Neither has been exercised.
+
 ## License
 
 Not yet chosen.
