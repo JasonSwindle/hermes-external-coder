@@ -2,7 +2,7 @@
 
 Runs a coding agent in its own container, fed by MQTT jobs, so the work never happens inside the Hermes gateway's process or its memory cap.
 
-Built on [pi](https://docs.pi.dev) as the engine. The design is engine-agnostic: the bridge knows a runner, not pi.
+Built on [pi](https://docs.pi.dev) as the engine. The design is engine-agnostic: the bridge knows a runner, not pi. The image follows pi's own containerization guide: a pinned node base, the packages needed to run shell tooling, and the engine installed from npm rather than vendored.[100]
 
 ## Why
 
@@ -92,7 +92,7 @@ mqtt-req --project kanban/workspaces/example --task @.pi-task.md --tools read,ba
 - The broker has **no ACL**: any authenticated client can publish a job, and a job is model spend. A shared secret in the payload is the intended mitigation and is not enforced by default.
 - **Clean session.** A job published while the bridge is down is lost; the caller republishes the same job id for a minute, and the bridge dedupes on it.
 - Scratch workspaces are deleted when their card completes, so run artifacts do not survive. Card-owned directories keep theirs.
-- Untested through this path: a **git-backed project** (every run so far had `vcs=none`), and **two jobs at once**.
+- Untested through this path, and marked [unverified] for that reason: a **git-backed project** (every run so far had `vcs=none`), and **two jobs at once**.
 
 ## Provenance
 
