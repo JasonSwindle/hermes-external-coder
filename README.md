@@ -42,7 +42,7 @@ package.json                 the one dependency (mqtt); `npm test` and `npm run 
 
 `node --test tests/` runs the suite from the repository root with no build step and no `PYTHONPATH` — Node 24 strips the types when it loads a `.ts` file. `npm run typecheck` is the check that Node does *not* perform: it runs `tsc --noEmit`, because passing tests say nothing about type correctness when the runtime ignores the annotations.
 
-The Python implementation (`bridge.py`, `ledger.py`, `caller.py`, `house.py`) is still in the tree on this branch as the behavioural reference. It is not what runs, and it goes away once the TypeScript bridge has held in production.
+The Python implementation has been removed from this branch. The only Python left in the tree is `vendor/pi_run.py`, the engine wrapper the container executes — it is third-party code we drive, not our implementation.
 
 ## Contract
 
