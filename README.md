@@ -30,17 +30,19 @@ The caller subscribes to its result topic, waits for the subscription acknowledg
 ## Layout
 
 ```text
-src/hermes_external_coder/   bridge.py  ledger.py  caller.py  house.py
-bin/mqtt-req                 script shim; resolves src/ and calls caller.main()
+src/hermes_external_coder/   bridge.ts  ledger.ts  caller.ts  mqtt.ts  config.ts  json.ts
+bin/mqtt-req                 script shim; resolves the package and calls the caller
 vendor/                      third-party code, copied verbatim (see vendor/README.md)
-  pi-run
+  pi_run.py
   mqtt/mqtt_client.py  mqtt/mqtt_codec.py
 docker/                      Dockerfile and the compose service block
 tests/  scripts/  docs/
-pyproject.toml               package metadata; console script mqtt-req -> caller:main
+package.json                 the one dependency (mqtt); `npm test` and `npm run typecheck`
 ```
 
-`pip install -e .` gives the `mqtt-req` console script; `bin/mqtt-req` exists because the deployed container runs the package from `src/` without installing it. `pytest` run from the repository root needs no `PYTHONPATH`: the root `conftest.py` puts `src/` on `sys.path`.
+`node --test tests/` runs the suite from the repository root with no build step and no `PYTHONPATH` — Node 24 strips the types when it loads a `.ts` file. `npm run typecheck` is the check that Node does *not* perform: it runs `tsc --noEmit`, because passing tests say nothing about type correctness when the runtime ignores the annotations.
+
+The Python implementation (`bridge.py`, `ledger.py`, `caller.py`, `house.py`) is still in the tree on this branch as the behavioural reference. It is not what runs, and it goes away once the TypeScript bridge has held in production.
 
 ## Contract
 
@@ -100,17 +102,18 @@ Every claim above can be checked against the code in this repository:
 
 | claim | where |
 |---|---|
-| job and receipt schema, reason enum | `src/hermes_external_coder/bridge.py` — `INTAKE_REASONS`, `RUN_REASONS`, `handle_message` |
-| lease, attempts, dead-letter, spend counter | `src/hermes_external_coder/ledger.py` |
-| pid-1 sweep guard | `src/hermes_external_coder/bridge.py` — `sweep()`, and `tests/test_bridge.py::test_sweep_refuses_to_walk_from_pid1` |
-| stale lock sweep | `src/hermes_external_coder/bridge.py` — `_sweep_stale_lock`, `tests/test_bridge.py::test_stale_lock_is_swept_and_fresh_is_kept` |
-| bridge is the only killer | `src/hermes_external_coder/bridge.py` — `_spawn_default` sets `PI_TIMEOUT=0`; `_terminate` signals |
-| tools allowlisted by the service | `src/hermes_external_coder/bridge.py` — `ALLOWED_TOOLS`, and `docker/pi-runner-service.yml` |
-| logging contract | `src/hermes_external_coder/bridge.py` — `setup_logging`, `_PlainFormatter` |
+| job and receipt schema, reason enum | `src/hermes_external_coder/bridge.ts` — the intake and run reason lists, `handleMessage` |
+| lease, attempts, dead-letter, spend counter | `src/hermes_external_coder/ledger.ts` |
+| pid-1 sweep guard | `src/hermes_external_coder/bridge.ts` — `sweep()`, and `tests/bridge.test.ts` |
+| stale lock sweep | `src/hermes_external_coder/bridge.ts` — the stale-lock sweep, and `tests/bridge.test.ts` |
+| bridge is the only killer | `src/hermes_external_coder/bridge.ts` — the spawn sets `PI_TIMEOUT=0`; termination signals the group |
+| tools allowlisted by the service | `src/hermes_external_coder/config.ts`, and `docker/pi-runner-service.yml` |
+| logging contract | `src/hermes_external_coder/bridge.ts` and `config.ts` — level and format validation, JSON lines |
+| protocol 5 and deferred acks | `src/hermes_external_coder/mqtt.ts` — `protocolVersion: 5`, `customHandleAcks` |
 | engine container recipe | `docker/Dockerfile`, following the pi containerization guide[100] |
-| exit codes | `src/hermes_external_coder/caller.py` — `request()` |
+| exit codes | `src/hermes_external_coder/caller.ts` |
 
-Two claims are marked **unverified** because nothing in this repository can back them: that a git-backed project works through this path, and that two jobs run correctly at once. Neither has been exercised.
+One claim remains **[unverified]**: that two jobs run correctly at once — the bridge has been observed with three concurrent jobs in the container, but never with two against the same project, and nothing has checked that the ledger's spend accounting holds under contention. The git-backed path, previously listed here as unproven, now has a proof: a card ran pi against a real repository, the run record carried `vcs: git` with a non-empty `changed_paths`, and the project's own gate passed afterwards.
 
 ## License
 
