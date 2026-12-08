@@ -1,0 +1,23 @@
+{
+  "name": "hermes-external-coder",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Run a coding agent in its own container, fed by MQTT jobs.",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "mqtt-req": "bin/mqtt-req"
+  },
+  "scripts": {
+    "test": "node --test tests/",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "mqtt": "5.17.0"
+  },
+  "devDependencies": {
+    "typescript": "^7.0.2"
+  }
+}

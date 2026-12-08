@@ -1,20 +1,18 @@
-#!/usr/bin/env python3
-"""Thin executable shim: find the package and hand off to ``caller.main()``.
+#!/usr/bin/env node
+/**
+ * Thin executable shim: resolve the source tree and hand off to caller.main().
+ *
+ * Node 24 strips TypeScript types on import, so the deployed checkout needs no build
+ * step and no installed package.
+ */
 
-Kept as a script, not only as the ``mqtt-req`` console entry point, because the
-deployed container does not install the package — it runs this file from the
-checkout/image layout, one level above ``src/``.
-"""
+import { main } from '../src/hermes_external_coder/caller.ts';
 
-import os
-import sys
-
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SRC = os.path.join(ROOT, "src")
-if os.path.isdir(SRC) and SRC not in sys.path:
-    sys.path.insert(0, SRC)
-
-from hermes_external_coder.caller import main  # noqa: E402
-
-if __name__ == "__main__":
-    sys.exit(main())
+main()
+  .then((code) => {
+    process.exitCode = code;
+  })
+  .catch((error) => {
+    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+    process.exitCode = 1;
+  });

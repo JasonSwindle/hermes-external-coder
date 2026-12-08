@@ -16,3 +16,7 @@ state/
 
 # Wrapper lock directory
 .pi-run.lock
+
+# Node
+node_modules/
+.pi-task.md
