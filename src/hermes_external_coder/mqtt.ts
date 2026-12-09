@@ -168,6 +168,8 @@ export interface ConnectOptions {
   logger?: Logger;
   /** Protocol version; production is 5, the offline broker fixture uses 4. */
   protocolVersion?: 4 | 5;
+  /** Keepalive in seconds, sent to the broker and to mqtt.js's ping timer. */
+  keepalive?: number;
 }
 
 /**
@@ -205,6 +207,84 @@ function safeJson(value: unknown): string {
     return jsonDumps(value ?? {});
   } catch {
     return '{}';
+  }
+}
+
+/**
+ * The narrow client surface the reconnect loop needs. Keeping it structural lets the
+ * subscription restoration be unit-tested without opening a socket.
+ */
+interface SubscriptionTarget {
+  connected: boolean;
+  disconnecting?: boolean;
+  reconnecting?: boolean;
+  stream?: { destroyed?: boolean } | null;
+  subscribeAsync(topic: string, opts: { qos: 0 | 1 | 2 }): Promise<unknown>;
+  end(force?: boolean): unknown;
+  reschedulePing?: (force?: boolean) => void;
+}
+
+function sessionUsable(client: SubscriptionTarget): boolean {
+  return (
+    client.connected &&
+    client.disconnecting !== true &&
+    client.reconnecting !== true &&
+    client.stream?.destroyed !== true
+  );
+}
+
+/**
+ * Re-arm mqtt.js's keepalive timer after a (re)connect.
+ *
+ * mqtt.js arms it on CONNACK, but reconnecting must not inherit a timer that the old
+ * session stopped. An explicit reschedule also gives a freshly restored subscription the
+ * full keepalive window before the first PINGREQ.
+ */
+export function rearmKeepalive(client: SubscriptionTarget): void {
+  if (sessionUsable(client)) client.reschedulePing?.(true);
+}
+
+/**
+ * Restore the caller's subscriptions on a new connection.
+ *
+ * A closed socket is not a subscription failure: SUBSCRIBE on a connection that is
+ * already gone either queues forever or fails with "Connection closed", and treating
+ * that as if the session were live is how a bridge ends up connected with no
+ * subscription. Skip closed connections, let the reconnect loop try the next one, and
+ * never send SUBSCRIBE except while the socket is actually usable.
+ */
+export async function restoreSubscriptions(
+  client: SubscriptionTarget,
+  subscriptions: ReadonlyMap<string, 0 | 1 | 2>,
+  logger: Logger,
+): Promise<boolean> {
+  if (!sessionUsable(client)) {
+    logger.warning('mqtt resubscribe skipped: connection is already closing');
+    return false;
+  }
+  try {
+    for (const [topic, qos] of subscriptions) {
+      if (!sessionUsable(client)) {
+        logger.warning(
+          `mqtt resubscribe interrupted: connection closed before subscribing to ${topic}`,
+        );
+        return false;
+      }
+      await client.subscribeAsync(topic, { qos });
+    }
+    rearmKeepalive(client);
+    return true;
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    if (sessionUsable(client)) {
+      logger.warning(`mqtt resubscribe failed: ${detail}; dropping this connection`);
+      client.end(true);
+    } else {
+      logger.warning(
+        `mqtt resubscribe interrupted: ${detail}; connection is already closing`,
+      );
+    }
+    return false;
   }
 }
 
@@ -269,9 +349,10 @@ export async function connect(options: ConnectOptions = {}): Promise<Client> {
   /*
    * Put an inbound PUBLISH on the consumer queue and hold the library's completion
    * callback until ``ack()``. The callback gates mqtt.js's packet pump, so a deferred
-   * acknowledgement also pauses *incoming* packets (including an outbound PUBACK). The
-   * bridge therefore acknowledges once its ledger write is durable, before it starts
-   * publishing receipts for the job.
+   * acknowledgement also pauses *incoming* packets: not just the job's own PUBACK, but
+   * every PINGRESP behind it. Holding one until an engine run ends therefore makes the
+   * client kill a healthy connection at 1.5x the keepalive. The bridge must acknowledge
+   * as soon as the job row is durably enqueued, before the engine starts.
    */
   const enqueue = (
     session: SessionFlag,
@@ -312,7 +393,7 @@ export async function connect(options: ConnectOptions = {}): Promise<Client> {
     // The wrapper owns reconnection so it can name the reason and apply real backoff.
     reconnectPeriod: 0,
     connectTimeout: timeoutMs,
-    keepalive: 60,
+    keepalive: options.keepalive ?? 60,
     clientId: process.env.PI_RUNNER_MQTT_CLIENT_ID || '',
     username: process.env.MQTT_USERNAME || '',
     password: process.env.MQTT_PASSWORD || '',
@@ -485,15 +566,8 @@ export async function connect(options: ConnectOptions = {}): Promise<Client> {
       active = session.client;
       everConnected = true;
       attempt = 0; // a successful CONNACK resets the backoff
-      try {
-        for (const [topic, qos] of subscriptions) {
-          await session.client.subscribeAsync(topic, { qos });
-        }
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error);
-        logger.warning(`mqtt resubscribe failed: ${detail}; dropping this connection`);
-        session.client.end(true);
-      }
+      rearmKeepalive(session.client);
+      await restoreSubscriptions(session.client, subscriptions, logger);
       if (firstPending) {
         firstPending = false;
         resolveFirst();
