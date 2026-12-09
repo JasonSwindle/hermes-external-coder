@@ -5,6 +5,8 @@
 //! receipt. Sweep, budget, leases and retries are deliberately absent.
 
 pub mod bridge;
+pub mod bridge_run;
+pub mod caller;
 pub mod config;
 pub mod engine;
 pub mod intake;

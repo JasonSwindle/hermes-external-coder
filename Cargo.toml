@@ -2,8 +2,13 @@
 name = "pi-mqtt-bridge"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.83"
 description = "Spike: MQTT v5 job intake for the pi-runner bridge"
 license = "MIT"
+
+[[bin]]
+name = "external-coder"
+path = "src/main.rs"
 
 [dependencies]
 rumqttc = { version = "=0.24.0", default-features = false }

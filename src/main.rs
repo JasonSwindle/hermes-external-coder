@@ -1,86 +1,55 @@
-//! Entry point: configure, connect over MQTT v5, subscribe, poll forever.
+//! One binary, two entry points: `external-coder {bridge,req,run}` and the
+//! compatibility name `mqtt-req` (argv[0]) which is always the client.
 
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use pi_mqtt_bridge::bridge_run;
+use pi_mqtt_bridge::caller;
 
-use rumqttc::v5::mqttbytes::v5::ConnectProperties;
-use rumqttc::v5::mqttbytes::QoS;
-use rumqttc::v5::{AsyncClient, Event, Incoming, MqttOptions};
-
-use pi_mqtt_bridge::bridge::Bridge;
-use pi_mqtt_bridge::config::Config;
-use pi_mqtt_bridge::ledger::Ledger;
-use pi_mqtt_bridge::JOB_TOPIC;
+const DISPATCH_USAGE: &str = "usage: external-coder {bridge,req,run} [args...]";
 
 #[tokio::main]
 async fn main() {
-    if let Err(error) = run().await {
-        eprintln!("pi-mqtt-bridge: {error}");
-        std::process::exit(1);
-    }
+    let argv: Vec<String> = std::env::args().collect();
+    let code = dispatch(&argv).await;
+    std::process::exit(code);
 }
 
-async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let cfg = Config::from_env()?;
-    std::fs::create_dir_all(&cfg.state_dir)?;
-    let ledger = Ledger::open(&cfg.state_dir.join("ledger.db"))?;
+async fn dispatch(argv: &[String]) -> i32 {
+    let invoked = argv
+        .first()
+        .and_then(|path| std::path::Path::new(path).file_name())
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
 
-    let mut options = MqttOptions::new(
-        format!("pi-bridge-{}", std::process::id()),
-        cfg.mqtt_host.clone(),
-        cfg.mqtt_port,
-    );
-    options.set_keep_alive(Duration::from_secs(30));
-    options.set_clean_start(true);
-    // Session expiry has no convenience setter in rumqttc 0.24; set it by hand.
-    let properties = ConnectProperties {
-        session_expiry_interval: Some(0),
-        ..Default::default()
-    };
-    options.set_connect_properties(properties);
-    if let Some(username) = &cfg.mqtt_username {
-        options.set_credentials(
-            username.clone(),
-            cfg.mqtt_password.clone().unwrap_or_default(),
-        );
+    // Deployed as /opt/data/scripts/mqtt-req -> a symlink to this one binary.
+    if invoked.ends_with("mqtt-req") {
+        return caller::main(&argv[1..]).await;
     }
 
-    let (client, mut eventloop) = AsyncClient::new(options, 64);
-    client.subscribe(JOB_TOPIC, QoS::AtLeastOnce).await?;
+    // `external-coder` and any unusual rename use subcommand mode.
+    let subcommand = match argv.get(1) {
+        Some(subcommand) => subcommand.as_str(),
+        None => {
+            eprintln!("{}", DISPATCH_USAGE);
+            return 2;
+        }
+    };
 
-    let bridge = Arc::new(Bridge::new(
-        Arc::new(cfg),
-        Arc::new(Mutex::new(ledger)),
-        client,
-    ));
-    eprintln!("pi-mqtt-bridge: subscribed to {}", JOB_TOPIC);
-
-    let mut connected_once = false;
-    loop {
-        match eventloop.poll().await {
-            Ok(Event::Incoming(Incoming::ConnAck(_))) => {
-                // Clean start means the broker forgets the filter on reconnect.
-                if connected_once {
-                    if let Err(error) = bridge.client.subscribe(JOB_TOPIC, QoS::AtLeastOnce).await
-                    {
-                        eprintln!("mqtt: resubscribe: {error}");
-                    }
-                }
-                connected_once = true;
-            }
-            Ok(Event::Incoming(Incoming::Publish(publish))) => {
-                if &publish.topic[..] == JOB_TOPIC.as_bytes() {
-                    Arc::clone(&bridge)
-                        .handle(&publish.payload[..], publish.retain)
-                        .await;
-                }
-            }
-            Ok(_) => {}
+    match subcommand {
+        "bridge" => match bridge_run::run().await {
+            Ok(()) => 0,
             Err(error) => {
-                // The event loop reconnects if we keep polling.
-                eprintln!("mqtt: {error}; reconnecting");
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                eprintln!("pi-mqtt-bridge: {error}");
+                1
             }
+        },
+        "req" => caller::main(&argv[2..]).await,
+        "run" => {
+            eprintln!("external-coder: run is not implemented yet");
+            2
+        }
+        _ => {
+            eprintln!("{}", DISPATCH_USAGE);
+            2
         }
     }
 }

@@ -35,17 +35,41 @@ pub struct Config {
 impl Config {
     /// Read the environment, failing loudly on a typo rather than filling a default.
     pub fn from_env() -> Result<Self, ConfigError> {
-        let mqtt_host = env_nonempty("MQTT_HOST")
+        Self::from_env_with(None, None)
+    }
+
+    /// As [`Config::from_env`], with the broker host/port optionally supplied by flags.
+    ///
+    /// An explicit flag wins over the environment; with neither, the same required
+    /// errors as the bridge apply.
+    pub fn from_env_with(
+        host_override: Option<String>,
+        port_override: Option<u16>,
+    ) -> Result<Self, ConfigError> {
+        let mqtt_host = host_override
+            .filter(|host| !host.trim().is_empty())
+            .or_else(|| env_nonempty("MQTT_HOST"))
             .ok_or_else(|| ConfigError("MQTT_HOST is required (broker host)".into()))?;
 
-        let port_raw = env_nonempty("MQTT_PORT")
-            .ok_or_else(|| ConfigError("MQTT_PORT is required (broker port)".into()))?;
-        let mqtt_port: u16 = port_raw
-            .parse()
-            .map_err(|_| ConfigError(format!("MQTT_PORT={port_raw} is not a valid port")))?;
-        if mqtt_port == 0 {
-            return Err(ConfigError("MQTT_PORT=0 is not a valid port".into()));
-        }
+        let mqtt_port = match port_override {
+            Some(port) => {
+                if port == 0 {
+                    return Err(ConfigError("MQTT_PORT=0 is not a valid port".into()));
+                }
+                port
+            }
+            None => {
+                let port_raw = env_nonempty("MQTT_PORT")
+                    .ok_or_else(|| ConfigError("MQTT_PORT is required (broker port)".into()))?;
+                let port: u16 = port_raw.parse().map_err(|_| {
+                    ConfigError(format!("MQTT_PORT={port_raw} is not a valid port"))
+                })?;
+                if port == 0 {
+                    return Err(ConfigError("MQTT_PORT=0 is not a valid port".into()));
+                }
+                port
+            }
+        };
 
         let work_root_raw =
             env_nonempty("WORK_ROOT").unwrap_or_else(|| "/work".to_string());

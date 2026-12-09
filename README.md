@@ -2,8 +2,9 @@
 
 A time-boxed proof that a Rust bridge can take over the TypeScript bridge's job
 intake: subscribe to `pi/jobs` over MQTT v5, validate, write a ledger row, spawn
-the engine under a deadline, publish a receipt. Sweep, budget, leases, retries, a
-CLI shim, images and cutover are deliberately **not** implemented.
+the engine under a deadline, publish a receipt. The first Rust port card adds the
+`mqtt-req` client; the `run` subcommand, images and cutover are deliberately
+**not** implemented.
 
 ## Layout
 
@@ -17,11 +18,40 @@ src/ledger.rs       one SQLite row per job id; INSERT OR IGNORE dedupe
 src/intake.rs       validate + ledger decision, no broker or engine
 src/engine.rs       task file + pi-run spawn + deadline kill
 src/bridge.rs       MQTT publishes and the per-job task
-src/main.rs         v5 connect, subscribe, event-loop poll
+src/bridge_run.rs   v5 connect, subscribe, event-loop poll
+src/caller.rs       mqtt-req client, argv parsing, transport abstraction
+src/main.rs         argv[0] and subcommand dispatch
 tests/intake.rs     one test per reason code, orderings, redelivery
 tests/ledger.rs     in-memory ledger behaviour
 tests/receipt.rs    receipt shape, messages, topics
+tests/req.rs        client exit codes, ordering, republish cap, retained clear
 ```
+
+## Invocation
+
+The single binary is installed as `external-coder`, with a compatibility symlink
+named `mqtt-req`:
+
+```
+external-coder bridge                 # the long-running MQTT bridge
+external-coder req --project P --task T
+external-coder run                    # not implemented yet (exit 2)
+mqtt-req --project P --task T         # argv[0] selects client mode
+mqtt-req job.json
+```
+
+`req` accepts `--project`, `--task` (literal or `@file`), `--tools`, `--timeout`,
+`--max-cost`, `--job-file`, `--token`, `--quiet-claimed`, `--host`, `--port`,
+`-h/--help`, and one bare positional job file. It validates before connecting,
+subscribes to `pi/results/<canonical job_id>` (waiting for the SUBACK), then
+publishes to `pi/jobs` at QoS 1. The same bytes are republished every 10 s, at
+most **6** times (7 publishes total), until a claimed or terminal receipt arrives.
+A terminal receipt is cleared with a 0-byte retained publish before it is printed.
+
+Exit codes: `0` success receipt, `1` error receipt, `2` usage or job-file error,
+`3` no terminal receipt before the deadline, `4` validation refusal, connect /
+subscribe / publish failure, or missing broker configuration. A validation
+refusal prints only `mqtt-req: <reason code>` and publishes nothing.
 
 Line counts (hand-written, `wc -l`): `src/` 1196, `tests/` 711, total 1907.
 
@@ -37,9 +67,11 @@ Line counts (hand-written, `wc -l`): `src/` 1196, `tests/` 711, total 1907.
 | `uuid =1.11.0` | The TS `canonicalUuid4` is parse + version-nibble + lowercase-hyphenated output. `Uuid::parse_str`, `get_version_num` and `Display` do exactly that in three lines and reject the same malformed spellings; a hand-rolled hex parser would be ~30 lines of the same check. |
 
 `Cargo.lock` now exists: the operator's host `cargo build` wrote it, and it is
-committed. It was not generated here (the authoring container has no cargo), so
-this tree cannot regenerate or inspect it locally. The exact `=` pins are what
-made that first lock deterministic.
+committed. The exact `=` pins are what made that first lock deterministic. A
+later re-resolve selected the highest versions compatible with the Rust 1.83
+gate (for example `backtrace 0.3.76`, `ahash 0.8.11`, `addr2line 0.25.1`), because
+the first lock had picked transitive releases whose manifests require newer
+cargo/edition features. Every version in the lock remains exact.
 
 ## Configuration
 
@@ -106,8 +138,10 @@ then replays `claimed` rather than spawning again.
 
 ## Tests
 
-`cargo test` needs no broker and no engine: 49 tests across validation, receipt
-shape, ledger dedupe and the intake decision. Temp directories are made by hand
+`cargo test` needs no broker and no engine: 65 tests across validation, receipt
+shape, ledger dedupe, the intake decision, and the 16 client acceptance tests in
+`tests/req.rs` (the fake transport is an in-memory broker, so ordering, the
+republish cap and the retained clear are asserted from an observed event log). Temp directories are made by hand
 under `std::env::temp_dir()` (no `tempfile` dependency) and removed on drop.
 Ledger tests use `Connection::open_in_memory()`.
 
