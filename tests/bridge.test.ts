@@ -14,6 +14,7 @@ import {
   receiptOf,
   receipts,
   settle,
+  sleep,
   waitUntil,
 } from './support.ts';
 
@@ -37,6 +38,65 @@ test('duplicate_while_running_is_claimed_once', async () => {
   await settle(bridge);
   assert.equal(bridge.spawn_count, 1);
   assert.equal(receiptOf(client, String(doc.job_id)).state, 'ok');
+});
+
+test('terminal_receipt_waits_for_run_record_and_matches_it', async () => {
+  // The engine sleeps for two seconds before writing its run record and exiting 0. No
+  // terminal receipt may appear while it is still running, and the one that does appear
+  // must be the run record's verdict, not a stopwatch or the wrapper's return code.
+  const { bridge, client, work } = makeBridge(makeTmp(), {
+    env_extra: { STUB_SLEEP: '2' },
+  });
+  const doc = job();
+  const jobId = String(doc.job_id);
+  const started = Date.now();
+  await send(bridge, doc);
+  assert.ok(await waitUntil(() => bridge.spawn_count === 1));
+
+  await sleep(1.0);
+  assert.deepEqual(
+    receipts(client, jobId).filter((receipt) => receipt.state !== 'claimed'),
+    [],
+    'a terminal receipt was published before the engine exited',
+  );
+
+  await settle(bridge, 10.0);
+  assert.ok(Date.now() - started >= 1900, 'the stub must have run for its full sleep');
+  const terminal = receipts(client, jobId).filter((receipt) => receipt.state !== 'claimed');
+  assert.equal(terminal.length, 1);
+  assert.equal(terminal[0].state, 'ok');
+
+  const logs = path.join(work, 'proj', 'logs');
+  const runName = fs.readdirSync(logs).find((name) => name.endsWith('.run.json'));
+  assert.ok(runName, 'the stub must have written a run record');
+  const record = JSON.parse(fs.readFileSync(path.join(logs, runName), 'utf8'));
+  assert.equal(terminal[0].exit, record.exit);
+  assert.equal(terminal[0].stop_reason, record.stop_reason);
+  assert.ok(Math.abs(Number(terminal[0].seconds) - Number(record.seconds)) <= 0.5);
+});
+
+test('gate_failure_is_error_even_when_record_exit_is_zero', async () => {
+  // The wrapper's gate chain exits 8 after writing a clean run record with exit 0. The
+  // wrapper's code decides the state; the record supplies the receipt's exit.
+  const { bridge, client, work } = makeBridge(makeTmp(), {
+    env_extra: { STUB_MODE: 'no_changes' },
+  });
+  const doc = job();
+  const jobId = String(doc.job_id);
+  await send(bridge, doc);
+  await settle(bridge);
+
+  const terminal = receipts(client, jobId).filter((receipt) => receipt.state !== 'claimed');
+  assert.equal(terminal.length, 1);
+  assert.equal(terminal[0].state, 'error');
+  assert.equal(terminal[0].reason, 'no_changes');
+
+  const logs = path.join(work, 'proj', 'logs');
+  const runName = fs.readdirSync(logs).find((name) => name.endsWith('.run.json'));
+  assert.ok(runName, 'the stub must have written a run record');
+  const record = JSON.parse(fs.readFileSync(path.join(logs, runName), 'utf8'));
+  assert.equal(record.exit, 0);
+  assert.equal(terminal[0].exit, record.exit);
 });
 
 test('duplicate_after_completion_replays_stored_receipt', async () => {

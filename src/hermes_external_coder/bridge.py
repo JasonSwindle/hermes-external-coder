@@ -46,7 +46,7 @@ INTAKE_REASONS = (
 )
 RUN_REASONS = (
     "timeout_killed", "cap_killed", "pi_exit", "empty_answer", "no_changes",
-    "abandoned", "bridge_error",
+    "spawn_failed", "abandoned", "bridge_error",
 )
 
 log = logging.getLogger("pi-runner.bridge")
@@ -729,7 +729,19 @@ class Bridge:
         try:
             task_file = self._task_file(job)
             self._sweep_stale_lock(project, job)
-            proc = await self.spawn(job, project, task_file)
+            try:
+                proc = await self.spawn(job, project, task_file)
+            except OSError as exc:
+                detail = f"{type(exc).__name__}: {exc}"
+                self.log.error("spawn_failed job=%s %s", job_id, detail)
+                receipt = make_receipt(job_id, "error", reason="spawn_failed",
+                                       attempt=self._attempt(job_id), message=detail)
+                self.ledger.finish(job_id, "error", reason="spawn_failed",
+                                   receipt=encode_receipt(receipt).decode("utf-8"),
+                                   message=detail)
+                self.ledger.settle(cap, 0.0, self.clock())
+                await self._receipt_and_log(receipt)
+                return
             self.spawn_count += 1
             try:
                 pgid = os.getpgid(proc.pid)
@@ -777,12 +789,68 @@ class Bridge:
             return None
         return read_json(status_path.replace(".status.json", ".run.json"))
 
+    def _job_status_record(self, job_id: str, project: str, before: set[str],
+                           proc) -> tuple[str | None, dict | None]:
+        """The status/run pair written by this job, never a sibling's by recency alone.
+
+        pi-run names both files after its own pid, so an exact filename match is the
+        strongest evidence. A wrapper that starts the worker in a new session writes the
+        record under the worker's pid; when no exact record exists, take the newest new
+        run record. A new status with no record yet is returned as-is so finish_run can
+        wait for that record rather than publishing a receipt from a stopwatch.
+        """
+        folder = os.path.join(project, "logs")
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            return None, None
+        pid = getattr(proc, "pid", None)
+        exact = None
+        candidates = []
+        for name in names:
+            if name in before or not name.startswith("pi-") \
+                    or not name.endswith(".status.json"):
+                continue
+            path = os.path.join(folder, name)
+            if pid is not None and name.endswith(f"-{pid}.status.json"):
+                exact = path
+            record = self._run_record(path)
+            if not record:
+                continue
+            if str(record.get("job_id") or "") == job_id:
+                return path, record
+            try:
+                mtime = os.path.getmtime(path)
+            except OSError:
+                mtime = 0.0
+            candidates.append((mtime, path, record))
+        if exact is not None:
+            record = self._run_record(exact)
+            if record:
+                return exact, record
+        if candidates:
+            _mtime, path, record = max(candidates, key=lambda item: item[0])
+            return path, record
+        return exact, None
+
     async def finish_run(self, job: dict, cap: float, proc, project: str,
                          before: set[str], kind: str | None,
                          started_wall: float, started: float) -> None:
         job_id = job["job_id"]
-        status_path = self._find_status(project, before)
-        record = self._run_record(status_path) or {}
+        deadline = started + float(job.get("timeout_s") or 0) + self.cfg.kill_margin_s
+        while True:
+            status_path, record = self._job_status_record(job_id, project, before, proc)
+            if record is not None:
+                break
+            if kind is not None:
+                # A forced kill can leave no record; the bridge's own verdict is the
+                # terminal evidence in that case.
+                record = {}
+                break
+            if self.monotonic() >= deadline:
+                self.log.warning("run_record_missing job=%s; leaving the receipt claimed", job_id)
+                return
+            await asyncio.sleep(min(self.cfg.poll_s, 0.25))
         status = read_json(status_path) if status_path else None
         status = status or {}
         rc = proc.returncode if proc.returncode is not None else -1
@@ -822,14 +890,18 @@ class Bridge:
         record_exit = record.get("exit")
         if isinstance(record_exit, int) and not isinstance(record_exit, bool):
             exit_code = record_exit
+        stop_reason = record.get("stop_reason")
         message = reason_message(reason, exit_code)
+        if stop_reason not in (None, ""):
+            message = f"{message}; stop_reason={stop_reason}"
 
         receipt = make_receipt(
             job_id, state, reason=reason, exit=exit_code, verdict=verdict,
             seconds=round(float(seconds), 3), turns=int(record.get("turns") or
                                                        status.get("turns") or 0),
             model=model, cost_usd=round(max(0.0, cost), 8), tokens_in=tokens_in,
-            tokens_out=tokens_out, attempt=attempt, out=out, message=message)
+            tokens_out=tokens_out, attempt=attempt, out=out, message=message,
+            stop_reason=stop_reason)
 
         self.ledger.finish(job_id, state, reason=reason,
                            receipt=encode_receipt(receipt).decode("utf-8"),
@@ -1092,6 +1164,7 @@ def refusal_message(reason: str) -> str:
         "timeout_killed": "deadline passed; process group signalled",
         "cap_killed": "cost cap reached; process group signalled",
         "pi_exit": "pi-run returned nonzero",
+        "spawn_failed": "pi-run could not be started",
         "empty_answer": "pi-run produced no assistant text",
         "no_changes": "pi-run succeeded but changed nothing",
         "abandoned": "lease expired and the run did not report",

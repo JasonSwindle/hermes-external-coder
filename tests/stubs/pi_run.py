@@ -8,6 +8,7 @@ Modes (STUB_MODE):
   never    ignore SIGTERM, sleep forever (the bridge must escalate to SIGKILL)
   fork     double-fork a detached grandchild, record its pid, exit 0
   nested   run the work in a session of its own and wait for it, like pi-run does
+  no_changes  write a normal clean run record and exit 8, like pi-run's gate chain
 
 A task file containing ``sleep=<seconds>`` overrides STUB_SLEEP for that job, so one job
 can outlive a sibling that finishes and sweeps.
@@ -160,4 +161,4 @@ if MODE == "timeout":
 time.sleep(SLEEP)
 write_status(COST)
 write_run(COST, 0)
-sys.exit(0)
+sys.exit(8 if MODE == "no_changes" else 0)

@@ -14,7 +14,16 @@
  *    consumer calls ``ack()`` — the bridge does that after its ledger write is fsynced.
  */
 
-import { connect as mqttConnect, type IClientOptions, type MqttClient } from 'mqtt';
+import {
+  connect as mqttConnect,
+  ReasonCodes,
+  type IClientOptions,
+  type IConnackPacket,
+  type MqttClient,
+} from 'mqtt';
+
+import { log, type Logger } from './config.ts';
+import { jsonDumps } from './json.ts';
 
 export const DEFAULT_TIMEOUT_S = 10.0;
 
@@ -151,77 +160,365 @@ export interface ConnectOptions {
   port?: number;
   /** Connection timeout in seconds. */
   timeout?: number;
+  /** First reconnect delay; doubled per failed attempt. Tests set it short. */
+  reconnectBaseMs?: number;
+  /** Reconnect delay ceiling; jitter is applied below it. */
+  reconnectMaxMs?: number;
+  /** The module logger by default; injectable so a test can read the close line. */
+  logger?: Logger;
+  /** Protocol version; production is 5, the offline broker fixture uses 4. */
+  protocolVersion?: 4 | 5;
+}
+
+/**
+ * CONNACK reason codes that mean the broker refused the credentials (or refused to
+ * accept this client id), rather than the transport failing. Only these stop the bridge.
+ * The 4/5 entries are the MQTT 3.1.1 spellings, kept for completeness even though this
+ * module asks for protocol 5.
+ */
+export const FATAL_CONNACK_CODES: ReadonlyMap<number, string> = new Map([
+  [0x85, 'client identifier not valid'],
+  [0x86, 'bad user name or password'],
+  [0x87, 'not authorized'],
+  [4, 'bad user name or password (MQTT 3.1.1)'],
+  [5, 'not authorized (MQTT 3.1.1)'],
+]);
+
+/** The named fatal meaning of a CONNACK code, or null when it is not credentials. */
+export function fatalConnackReason(code: unknown): string | null {
+  return typeof code === 'number' ? (FATAL_CONNACK_CODES.get(code) ?? null) : null;
+}
+
+function errorCode(error: unknown): number | null {
+  if (error === null || typeof error !== 'object') return null;
+  const code = (error as { code?: unknown }).code;
+  return typeof code === 'number' ? code : null;
+}
+
+function codeLabel(code: number): string {
+  const name = (ReasonCodes as Record<number, string>)[code];
+  return `0x${code.toString(16)}${name ? ` (${name})` : ''}`;
+}
+
+function safeJson(value: unknown): string {
+  try {
+    return jsonDumps(value ?? {});
+  } catch {
+    return '{}';
+  }
+}
+
+function peerDescription(client: MqttClient, host: string, port: number): string {
+  const stream = client.stream as unknown as {
+    remoteAddress?: string;
+    remotePort?: number;
+    socket?: { remoteAddress?: string; remotePort?: number };
+  };
+  const socket = stream?.socket ?? stream;
+  const address = socket?.remoteAddress;
+  const remotePort = socket?.remotePort;
+  if (typeof address === 'string' && address.length > 0) {
+    return `${host}:${port} via ${address}:${remotePort ?? port}`;
+  }
+  return `${host}:${port}`;
+}
+
+interface Session {
+  client: MqttClient;
+  closed: Promise<void>;
+  closeReason: () => string;
+}
+
+interface SessionFlag {
+  current: boolean;
 }
 
 /**
  * Open a clean-session connection to the house broker.
  *
- * Credentials come from the environment the compose service already sets. Reconnect is
- * off: the bridge treats a dropped session as fatal (exit 4) rather than pretending a job
- * published in the gap still exists.
+ * A transport drop is not fatal. After the first successful CONNACK the wrapper keeps one
+ * consumer queue open and reconnects with jittered exponential backoff, restoring every
+ * subscription the caller registered. Only an explicit CONNACK refusal of the credentials
+ * ends the queue with an error (and therefore the bridge). A clean session means a job
+ * published in the gap is still lost; the caller's republish loop is the recovery for it.
  */
 export async function connect(options: ConnectOptions = {}): Promise<Client> {
   const host = options.host || process.env.MQTT_HOST || '127.0.0.1';
   const port = Number(options.port || process.env.MQTT_PORT || 1883);
   const timeoutMs = (options.timeout ?? DEFAULT_TIMEOUT_S) * 1000;
+  const logger = options.logger ?? log;
+  const reconnectBaseMs = Math.max(1, options.reconnectBaseMs ?? 500);
+  const reconnectMaxMs = Math.max(reconnectBaseMs, options.reconnectMaxMs ?? 30_000);
   const queue = new MessageQueue();
+  const subscriptions = new Map<string, 0 | 1 | 2>();
   let closing = false;
-
-  const client = await new Promise<MqttClient>((resolve, reject) => {
-    const settings: IClientOptions = {
-      host,
-      port,
-      protocol: 'mqtt',
-      // mqtt.js defaults to 4. Session expiry only exists in 5, and the contract says a
-      // dropped session is not resumed — so ask for 5 and then throw the session away.
-      protocolVersion: 5,
-      clean: true,
-      properties: { sessionExpiryInterval: 0 },
-      reconnectPeriod: 0,
-      connectTimeout: timeoutMs,
-      keepalive: 60,
-      clientId: process.env.PI_RUNNER_MQTT_CLIENT_ID || '',
-      username: process.env.MQTT_USERNAME || '',
-      password: process.env.MQTT_PASSWORD || '',
-      /*
-       * mqtt.js acknowledges a QoS 1 PUBLISH from inside its own handler. Capture the
-       * acknowledgement instead; the consumer sends it with ``ack()`` once the work the
-       * message caused is durable.
-       */
-      customHandleAcks: (topic, payload, packet, done) => {
-        let acknowledged = false;
-        queue.push({
-          topic,
-          payload: new Uint8Array(payload),
-          retained: Boolean(packet.retain),
-          ack: () => {
-            if (acknowledged) return;
-            acknowledged = true;
-            // The library treats a numeric first argument as the PUBACK reason code.
-            done(0);
-          },
-        });
-      },
-    };
-
-    const connected = mqttConnect(settings);
-    connected.once('connect', () => resolve(connected));
-    connected.once('error', (error: Error) => {
-      if (connected.connected || closing) {
-        queue.end(error);
-        return;
-      }
-      connected.end(true);
-      reject(error);
-    });
-    connected.on('close', () => {
-      if (!closing) queue.end(null);
-    });
+  let active: MqttClient | null = null;
+  let pending: MqttClient | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryResolve: (() => void) | null = null;
+  let attempt = 0;
+  let everConnected = false;
+  let firstPending = true;
+  let resolveFirst!: () => void;
+  let rejectFirst!: (error: Error) => void;
+  const firstConnection = new Promise<void>((resolve, reject) => {
+    resolveFirst = resolve;
+    rejectFirst = reject;
   });
+
+  /*
+   * Put an inbound PUBLISH on the consumer queue and hold the library's completion
+   * callback until ``ack()``. The callback gates mqtt.js's packet pump, so a deferred
+   * acknowledgement also pauses *incoming* packets (including an outbound PUBACK). The
+   * bridge therefore acknowledges once its ledger write is durable, before it starts
+   * publishing receipts for the job.
+   */
+  const enqueue = (
+    session: SessionFlag,
+    topic: string,
+    payload: Uint8Array | string,
+    retained: boolean,
+    send: () => void,
+  ): void => {
+    let acknowledged = false;
+    const body = typeof payload === 'string'
+      ? new Uint8Array(Buffer.from(payload, 'utf8'))
+      : new Uint8Array(payload);
+    queue.push({
+      topic,
+      payload: body,
+      retained,
+      ack: () => {
+        if (acknowledged) return;
+        acknowledged = true;
+        if (!session.current) {
+          logger.warning(`mqtt dropping ack for ${topic}: the message belongs to a closed session`);
+          return;
+        }
+        send();
+      },
+    });
+  };
+
+  const settingsFor = (session: SessionFlag): IClientOptions => ({
+    host,
+    port,
+    protocol: 'mqtt',
+    // mqtt.js defaults to 4. Session expiry only exists in 5, and the contract says a
+    // dropped session is not resumed — so ask for 5 and then throw the session away.
+    protocolVersion: options.protocolVersion ?? 5,
+    clean: true,
+    ...(options.protocolVersion === 4 ? {} : { properties: { sessionExpiryInterval: 0 } }),
+    // The wrapper owns reconnection so it can name the reason and apply real backoff.
+    reconnectPeriod: 0,
+    connectTimeout: timeoutMs,
+    keepalive: 60,
+    clientId: process.env.PI_RUNNER_MQTT_CLIENT_ID || '',
+    username: process.env.MQTT_USERNAME || '',
+    password: process.env.MQTT_PASSWORD || '',
+    /*
+     * mqtt.js acknowledges a QoS 1 PUBLISH from inside its own handler. Capture the
+     * acknowledgement instead; the consumer sends it with ``ack()`` once the work the
+     * message caused is durable.
+     *
+     * The session flag is the session boundary: an ack for a message from a connection
+     * that has since closed is dropped instead of being sent down the new socket. A
+     * redelivered job on the new connection is a new PUBLISH with its own ack closure.
+     */
+    customHandleAcks: (topic, payload, packet, done) => {
+      enqueue(session, topic, payload, Boolean(packet.retain), () => {
+        // The library treats a numeric first argument as the PUBACK reason code.
+        done(0);
+      });
+    },
+  });
+
+  const openSession = (): Promise<Session> => {
+    const flag: SessionFlag = { current: false };
+    const client = mqttConnect(settingsFor(flag));
+    /*
+     * mqtt.js only honours ``customHandleAcks`` for protocol 5. The offline broker
+     * fixture speaks 3.1.1, so give that path the same deferred acknowledgement by
+     * taking over ``handleMessage`` (the callback mqtt.js uses for the PUBACK). Without
+     * this a protocol-4 session accepts the subscription and then never delivers a
+     * message to the consumer queue.
+     */
+    if ((options.protocolVersion ?? 5) === 4) {
+      const protocol4 = client as unknown as {
+        handleMessage: (
+          packet: { topic: string; payload: Buffer | string; retain?: boolean },
+          callback: (error?: Error) => void,
+        ) => void;
+      };
+      protocol4.handleMessage = (packet, callback) => {
+        enqueue(flag, packet.topic, packet.payload, Boolean(packet.retain), () => callback());
+      };
+    }
+    pending = client;
+    let settled = false;
+    let lastError: Error | null = null;
+    let disconnectReason: string | null = null;
+    let resolveClosed!: () => void;
+    const closed = new Promise<void>((resolve) => {
+      resolveClosed = resolve;
+    });
+    let resolveReady!: (session: Session) => void;
+    let rejectReady!: (error: Error) => void;
+    const ready = new Promise<Session>((resolve, reject) => {
+      resolveReady = resolve;
+      rejectReady = reject;
+    });
+
+    client.on('error', (error: Error) => {
+      // Keep the error as the close reason; the connection loop decides whether a
+      // CONNACK refusal is fatal and names the code in one place.
+      lastError = error;
+    });
+    client.on('disconnect', (packet: { reasonCode?: number; properties?: unknown }) => {
+      const code = Number(packet.reasonCode ?? 0);
+      disconnectReason =
+        `broker sent DISCONNECT reason=${codeLabel(code)} properties=${safeJson(packet.properties)}`;
+    });
+    client.on('close', () => {
+      flag.current = false;
+      if (pending === client) pending = null;
+      resolveClosed();
+      if (settled) return;
+      settled = true;
+      rejectReady(lastError ?? new Error('connection closed before CONNACK'));
+    });
+    client.once('connect', (packet: IConnackPacket) => {
+      if (settled) return;
+      settled = true;
+      flag.current = true;
+      const code = Number(
+        packet.reasonCode ?? (packet as unknown as { returnCode?: number }).returnCode ?? 0,
+      );
+      logger.info(
+        `mqtt connected peer=${peerDescription(client, host, port)} ` +
+          `connack=${codeLabel(code)} properties=${safeJson(packet.properties)}`,
+      );
+      resolveReady({
+        client,
+        closed,
+        closeReason: () => {
+          if (disconnectReason !== null) return disconnectReason;
+          if (lastError !== null) return lastError.message;
+          return 'socket closed without a protocol reason';
+        },
+      });
+    });
+    return ready;
+  };
+
+  const waitRetry = (delayMs: number): Promise<boolean> => {
+    if (closing) return Promise.resolve(true);
+    return new Promise<boolean>((resolve) => {
+      retryResolve = () => {
+        retryResolve = null;
+        resolve(true);
+      };
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        retryResolve = null;
+        resolve(closing);
+      }, delayMs);
+    });
+  };
+
+  const stopRetry = (): void => {
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    const wake = retryResolve;
+    retryResolve = null;
+    if (wake !== null) wake();
+  };
+
+  const nextDelay = (): number => {
+    const exponential = Math.min(reconnectMaxMs, reconnectBaseMs * 2 ** attempt);
+    attempt += 1;
+    // Jitter keeps a fleet of bridges from reconnecting in lockstep after a broker restart.
+    return Math.max(1, Math.round(exponential * (0.75 + Math.random() * 0.5)));
+  };
+
+  const connectionLoop = async (): Promise<void> => {
+    while (!closing) {
+      let session: Session;
+      try {
+        session = await openSession();
+      } catch (error) {
+        const failure = error instanceof Error ? error : new Error(String(error));
+        const refused = errorCode(failure);
+        const fatal = fatalConnackReason(refused);
+        if (fatal !== null) {
+          logger.warning(
+            `mqtt connection refused by broker reason=${codeLabel(refused as number)}: ${fatal}; not retrying`,
+          );
+          if (firstPending) {
+            firstPending = false;
+            rejectFirst(failure);
+          } else if (!queue.ended) {
+            // A refused credential after a good connection must end the consumer, not
+            // loop forever: the bridge maps a rejected queue to exit 4.
+            queue.end(failure);
+          }
+          return;
+        }
+        if (!everConnected) {
+          // A startup failure still fails fast: the caller's contract is exit 4, and a
+          // bridge that has never owned the subscription has no state worth preserving.
+          if (firstPending) {
+            firstPending = false;
+            rejectFirst(failure);
+          }
+          return;
+        }
+        if (closing) return;
+        const delay = nextDelay();
+        logger.warning(`mqtt reconnect failed: ${failure.message}; retrying in ${delay}ms`);
+        if (await waitRetry(delay)) return;
+        continue;
+      }
+
+      active = session.client;
+      everConnected = true;
+      attempt = 0; // a successful CONNACK resets the backoff
+      try {
+        for (const [topic, qos] of subscriptions) {
+          await session.client.subscribeAsync(topic, { qos });
+        }
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        logger.warning(`mqtt resubscribe failed: ${detail}; dropping this connection`);
+        session.client.end(true);
+      }
+      if (firstPending) {
+        firstPending = false;
+        resolveFirst();
+      }
+
+      await session.closed;
+      if (active === session.client) active = null;
+      if (closing) return;
+      const reason = session.closeReason();
+      const delay = nextDelay();
+      logger.warning(
+        `mqtt connection lost peer=${host}:${port} reason=${reason}; ` +
+          `reconnecting in ${delay}ms (attempt ${attempt})`,
+      );
+      if (await waitRetry(delay)) return;
+    }
+  };
+
+  const loop = connectionLoop();
+  await firstConnection;
 
   return {
     async publish(topic, payload = new Uint8Array(), options = {}) {
-      if (!client.connected) throw new Error('not connected to the broker');
+      const client = active;
+      if (client === null || !client.connected) throw new Error('not connected to the broker');
       // publishAsync accepts string | Buffer; normalise the wrapper's Uint8Array too.
       const body = typeof payload === 'string' ? Buffer.from(payload, 'utf8') : Buffer.from(payload);
       await client.publishAsync(topic, body, {
@@ -230,6 +527,9 @@ export async function connect(options: ConnectOptions = {}): Promise<Client> {
       });
     },
     async subscribe(topic, qos = 1) {
+      subscriptions.set(topic, qos);
+      const client = active;
+      if (client === null || !client.connected) throw new Error('not connected to the broker');
       await client.subscribeAsync(topic, { qos });
     },
     messages() {
@@ -242,9 +542,32 @@ export async function connect(options: ConnectOptions = {}): Promise<Client> {
       message.ack();
     },
     async close() {
+      if (closing) {
+        await loop.catch(() => undefined);
+        return;
+      }
       closing = true;
-      await client.endAsync(false);
+      stopRetry();
+      // There can briefly be two clients during a reconnect: the established one and the
+      // one whose CONNACK is pending. End both, otherwise the survivor keeps a socket or
+      // reconnect timer alive after close() returns.
+      const clients = new Set<MqttClient>();
+      if (active !== null) clients.add(active);
+      if (pending !== null) clients.add(pending);
+      await Promise.all(
+        [...clients].map(async (client) => {
+          try {
+            await (client.connected ? client.endAsync(false) : client.endAsync(true));
+          } catch {
+            /* the socket may already be gone */
+          }
+        }),
+      );
       queue.end(null);
+      await loop.catch(() => undefined);
+      // Retry can only have been armed before `closing` was set; clear it once more so a
+      // successful close() never leaves a reconnect timer holding the event loop open.
+      stopRetry();
     },
   };
 }

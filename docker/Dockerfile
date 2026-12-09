@@ -18,18 +18,19 @@ RUN npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.8.0
 COPY src/ /opt/pi-runner/src/
 COPY bin/ /opt/pi-runner/bin/
 COPY vendor/ /opt/pi-runner/vendor/
+# Runtime dependencies come from the lockfile; mqtt is the only production dependency.
+COPY package.json package-lock.json tsconfig.json /opt/pi-runner/
+RUN cd /opt/pi-runner && npm ci --omit=dev
 # The wrapper stays at the path docker/pi-runner-service.yml names in PI_RUN; vendor/pi_run.py
 # is its source of truth in this repository.
 COPY vendor/pi_run.py /opt/pi-runner/pi_run.py
 RUN chmod 0755 /opt/pi-runner/pi_run.py /opt/pi-runner/vendor/pi_run.py /opt/pi-runner/bin/mqtt-req
 ENV PI_RUN=/opt/pi-runner/pi_run.py
 
-# Lets `python3 -m hermes_external_coder.bridge` resolve the package without an install.
-ENV PYTHONPATH=/opt/pi-runner/src
 # The wrapper's default binary path is the host's install; inside the image npm puts it here.
 ENV PI_BIN=/usr/local/bin/pi
 # The container runs as uid 1000, so its home must exist and belong to it before pi writes
 # its session store there.
 RUN mkdir -p /home/pi/.pi/agent && chown -R 1000:1000 /home/pi
 WORKDIR /work
-ENTRYPOINT ["python3", "-m", "hermes_external_coder.bridge"]
+ENTRYPOINT ["node", "/opt/pi-runner/src/hermes_external_coder/bridge.ts"]

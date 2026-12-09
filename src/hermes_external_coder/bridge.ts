@@ -50,7 +50,7 @@ export const INTAKE_REASONS = [
 ] as const;
 export const RUN_REASONS = [
   'timeout_killed', 'cap_killed', 'pi_exit', 'empty_answer', 'no_changes',
-  'abandoned', 'bridge_error',
+  'spawn_failed', 'abandoned', 'bridge_error',
 ] as const;
 
 const SIGNALS = osConstants.signals as Record<string, number>;
@@ -118,6 +118,16 @@ function isUuid4(value: unknown): boolean {
 export function readJson(file: string): JsonObject | null {
   try {
     const parsed: unknown = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return asObject(parsed);
+  } catch {
+    return null;
+  }
+}
+
+/** Async form for the job path: a status poll must not wait on the event loop. */
+export async function readJsonAsync(file: string): Promise<JsonObject | null> {
+  try {
+    const parsed: unknown = JSON.parse(await fs.promises.readFile(file, 'utf8'));
     return asObject(parsed);
   } catch {
     return null;
@@ -431,6 +441,7 @@ export function refusalMessage(reason: string): string {
     timeout_killed: 'deadline passed; process group signalled',
     cap_killed: 'cost cap reached; process group signalled',
     pi_exit: 'pi-run returned nonzero',
+    spawn_failed: 'pi-run could not be started',
     empty_answer: 'pi-run produced no assistant text',
     no_changes: 'pi-run succeeded but changed nothing',
     abandoned: 'lease expired and the run did not report',
@@ -569,6 +580,24 @@ export class Bridge {
     retained = false,
     ack?: () => void,
   ): Promise<void> {
+    let acknowledged = false;
+    /*
+     * A QoS 1 PUBACK must not escape before the job row can survive a power cut.
+     *
+     * It must escape before the first outbound publish, though: mqtt.js gates its packet
+     * pump on this callback, so holding it while waiting for the receipt's PUBACK
+     * deadlocks the connection. Acknowledge as soon as the row is durable, then replay
+     * or admit — both of which publish.
+     */
+    const acknowledge = async (): Promise<void> => {
+      if (ack === undefined || acknowledged) return;
+      acknowledged = true;
+      try {
+        await this.ledger.syncAsync();
+      } finally {
+        ack();
+      }
+    };
     try {
       const [job, reason, jobId] = validateJob(payload, this.cfg);
       if (retained) {
@@ -578,6 +607,7 @@ export class Bridge {
         return;
       }
       if (reason !== null) {
+        await acknowledge();
         await this.reject(jobId, reason);
         return;
       }
@@ -587,6 +617,7 @@ export class Bridge {
       const inserted = this.ledger.insert_queued(canonicalId, job, workdir);
       const row = this.ledger.get(canonicalId);
       if (row === null) return;
+      await acknowledge();
       if (!inserted) {
         await this.replay(row);
         return;
@@ -595,14 +626,7 @@ export class Bridge {
       if (task !== undefined) return;
       await this.admit(job, row);
     } finally {
-      // A QoS 1 PUBACK must not escape before the job row can survive a power cut.
-      if (ack !== undefined) {
-        try {
-          this.ledger.sync();
-        } finally {
-          ack();
-        }
-      }
+      await acknowledge();
     }
   }
 
@@ -738,6 +762,19 @@ export class Bridge {
     return file;
   }
 
+  /** Async task-file write used by execute(); taskFile() keeps the sync surface. */
+  async _task_file_async(job: JsonObject): Promise<string> {
+    if (job.task_path) return String(job.task_path);
+    const directory = path.join(this.cfg.state_dir, 'tasks');
+    await fs.promises.mkdir(directory, { recursive: true });
+    const file = path.join(directory, `${String(job.job_id)}.md`);
+    const tmp = `${file}.tmp`;
+    const task = String(job.task);
+    await fs.promises.writeFile(tmp, task.endsWith('\n') ? task : task + '\n', 'utf8');
+    await fs.promises.rename(tmp, file);
+    return file;
+  }
+
   _sweep_stale_lock(project: string, job: JsonObject): void {
     /**
      * Remove a lock left behind by a run that never cleaned up.
@@ -825,6 +862,17 @@ export class Bridge {
     }
   }
 
+  async _status_files_async(project: string): Promise<Set<string>> {
+    try {
+      return new Set(
+        (await fs.promises.readdir(path.join(project, 'logs')))
+          .filter((name) => name.startsWith('pi-') && name.endsWith('.status.json')),
+      );
+    } catch {
+      return new Set();
+    }
+  }
+
   _find_status(project: string, before: Set<string>): string | null {
     const folder = path.join(project, 'logs');
     let latest: string | null = null;
@@ -849,6 +897,38 @@ export class Bridge {
       if (mtime > latestMtime) {
         latest = file;
         latestMtime = mtime;
+      }
+    }
+    return latest;
+  }
+
+  async _find_status_async(project: string, before: Set<string>): Promise<string | null> {
+    const folder = path.join(project, 'logs');
+    let names: string[];
+    try {
+      names = await fs.promises.readdir(folder);
+    } catch {
+      return null;
+    }
+    const found = await Promise.all(
+      names
+        .filter((name) => !before.has(name) && name.startsWith('pi-') && name.endsWith('.status.json'))
+        .map(async (name) => {
+          const file = path.join(folder, name);
+          try {
+            const stat = await fs.promises.stat(file);
+            return { file, mtime: stat.mtimeMs / 1000 };
+          } catch {
+            return null;
+          }
+        }),
+    );
+    let latest: string | null = null;
+    let latestMtime = -1.0;
+    for (const entry of found) {
+      if (entry !== null && entry.mtime > latestMtime) {
+        latest = entry.file;
+        latestMtime = entry.mtime;
       }
     }
     return latest;
@@ -928,9 +1008,9 @@ export class Bridge {
         await this._terminate(proc, pgid, 'timeout_killed', jobId);
         return 'timeout_killed';
       }
-      if (statusPath === null) statusPath = this._find_status(project, before);
+      if (statusPath === null) statusPath = await this._find_status_async(project, before);
       if (statusPath !== null) {
-        const doc = readJson(statusPath);
+        const doc = await readJsonAsync(statusPath);
         if (doc !== null) {
           cost = Bridge._status_cost(doc);
           const [tokensIn, tokensOut] = Bridge._usage_tokens(doc);
@@ -951,14 +1031,34 @@ export class Bridge {
     const project = path.resolve(this.cfg.work_root, String(job.project));
     const startedWall = this.clock();
     const started = this.monotonic();
-    const before = this._status_files(project);
+    const before = await this._status_files_async(project);
     let proc: ChildProcess | null = null;
     let pgid = 0;
     let kind: string | null = null;
     try {
-      const taskFile = this._task_file(job);
+      const taskFile = await this._task_file_async(job);
       this._sweep_stale_lock(project, job);
-      proc = await this.spawn(job, project, taskFile);
+      try {
+        proc = await this.spawn(job, project, taskFile);
+      } catch (error) {
+        const detail = error instanceof Error
+          ? `${error.constructor.name}: ${error.message}`
+          : String(error);
+        this.log.error(`spawn_failed job=${jobId} ${detail}`);
+        const receipt = makeReceipt(jobId, 'error', {
+          reason: 'spawn_failed',
+          attempt: this._attempt(jobId),
+          message: detail,
+        });
+        this.ledger.finish(jobId, 'error', {
+          reason: 'spawn_failed',
+          receipt: encodeReceipt(receipt).toString('utf8'),
+          message: detail,
+        });
+        this.ledger.settle(cap, 0.0, this.clock());
+        await this._receipt_and_log(receipt);
+        return;
+      }
       this.spawn_count += 1;
       const pid = proc.pid ?? 0;
       pgid = pid ? pgidOf(pid) : pid;
@@ -1016,6 +1116,61 @@ export class Bridge {
     return readJson(statusPath.replace('.status.json', '.run.json'));
   }
 
+  async _run_record_async(statusPath: string | null): Promise<JsonObject | null> {
+    if (!statusPath) return null;
+    return readJsonAsync(statusPath.replace('.status.json', '.run.json'));
+  }
+
+  async _job_status_record(
+    jobId: string,
+    project: string,
+    before: Set<string>,
+    proc: ChildProcess,
+  ): Promise<[string | null, JsonObject | null]> {
+    // pi-run names both files after its own pid, so an exact filename match is the
+    // strongest evidence. A wrapper that starts its worker in a new session writes the
+    // record under the worker's pid; when no exact record exists, take the newest new
+    // run record. A new status with no record yet is returned as-is so finish_run can
+    // wait for that record rather than publishing a receipt from a stopwatch.
+    const folder = path.join(project, 'logs');
+    let names: string[];
+    try {
+      names = await fs.promises.readdir(folder);
+    } catch {
+      return [null, null];
+    }
+    const pid = proc.pid;
+    let exact: string | null = null;
+    const candidates: { file: string; record: JsonObject; mtime: number }[] = [];
+    for (const name of names) {
+      if (before.has(name) || !name.startsWith('pi-') || !name.endsWith('.status.json')) {
+        continue;
+      }
+      const file = path.join(folder, name);
+      if (pid !== undefined && name.endsWith(`-${pid}.status.json`)) exact = file;
+      const record = await this._run_record_async(file);
+      if (record === null) continue;
+      if (String(record.job_id ?? '') === jobId) return [file, record];
+      let mtime = 0;
+      try {
+        mtime = (await fs.promises.stat(file)).mtimeMs;
+      } catch {
+        /* a file removed mid-scan is not a candidate */
+      }
+      candidates.push({ file, record, mtime });
+    }
+    if (exact !== null) {
+      const record = await this._run_record_async(exact);
+      if (record !== null) return [exact, record];
+    }
+    if (candidates.length > 0) {
+      candidates.sort((left, right) => left.mtime - right.mtime);
+      const latest = candidates[candidates.length - 1];
+      return [latest.file, latest.record];
+    }
+    return [exact, null];
+  }
+
   async finish_run(
     job: JsonObject,
     cap: number,
@@ -1027,15 +1182,35 @@ export class Bridge {
     started: number,
   ): Promise<void> {
     const jobId = String(job.job_id);
-    const statusPath = this._find_status(project, before);
-    const record = this._run_record(statusPath) ?? {};
-    const status = (statusPath ? readJson(statusPath) : null) ?? {};
+    const deadline = started + Number(job.timeout_s || 0) + this.cfg.kill_margin_s;
+    let statusPath: string | null = null;
+    let found: JsonObject | null = null;
+    for (;;) {
+      [statusPath, found] = await this._job_status_record(jobId, project, before, proc);
+      if (found !== null) break;
+      if (kind !== null) {
+        // A forced kill can leave no record; the bridge's own verdict is the terminal
+        // evidence in that case.
+        found = {};
+        break;
+      }
+      if (this.monotonic() >= deadline) {
+        this.log.warning(`run_record_missing job=${jobId}; leaving the receipt claimed`);
+        return;
+      }
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, Math.min(this.cfg.poll_s, 0.25) * 1000);
+      });
+    }
+    const record = found ?? {};
+    const status = (statusPath ? await readJsonAsync(statusPath) : null) ?? {};
     const exitCodeRaw = proc.exitCode;
-    const rc = exitCodeRaw !== null
+    let rc = exitCodeRaw !== null
       ? exitCodeRaw
       : proc.signalCode !== null
         ? -signalNumber(proc.signalCode)
         : -1;
+    const recordExit = integerValue(record.exit);
     let exitCode = rc < 0 ? 128 + (-rc) : rc;
 
     let reason = kind;
@@ -1076,9 +1251,12 @@ export class Bridge {
     const model = String(record.model || status.model || '');
     const verdictValue = integerValue(record.verdict);
     const verdict = verdictValue ?? 0;
-    const recordExit = integerValue(record.exit);
     if (recordExit !== null) exitCode = recordExit;
-    const message = reasonMessage(reason, exitCode);
+    const stopReason = record.stop_reason;
+    let message = reasonMessage(reason, exitCode);
+    if (stopReason !== undefined && stopReason !== null && stopReason !== '') {
+      message = `${message}; stop_reason=${String(stopReason)}`;
+    }
 
     const turnsValue = record.turns || status.turns || 0;
     const turns = Math.trunc(Number(turnsValue) || 0);
@@ -1095,6 +1273,7 @@ export class Bridge {
       attempt,
       out,
       message,
+      stop_reason: stopReason ?? null,
     });
 
     this.ledger.finish(jobId, state, {

@@ -31,7 +31,8 @@ The caller subscribes to its result topic, waits for the subscription acknowledg
 
 ```text
 src/hermes_external_coder/   bridge.ts  ledger.ts  caller.ts  mqtt.ts  config.ts  json.ts
-bin/mqtt-req                 script shim; resolves the package and calls the caller
+bin/mqtt-req                 shell shim for the extensionless deployed name
+bin/mqtt-req.ts              Node entry point; loads broker settings and calls the caller
 vendor/                      third-party code, copied verbatim (see vendor/README.md)
   pi_run.py
   mqtt/mqtt_client.py  mqtt/mqtt_codec.py
@@ -59,10 +60,11 @@ Receipt, published to `pi/results/<job_id>` and retained:
 
 ```json
 {"v":1,"job_id":"...","state":"claimed|ok|error","reason":null,"exit":0,"verdict":0,
- "seconds":1.8,"turns":1,"model":"...","cost_usd":0.00013,"tokens_in":866,"tokens_out":3}
+ "seconds":1.8,"turns":1,"model":"...","cost_usd":0.00013,"tokens_in":866,"tokens_out":3,
+ "stop_reason":"stop"}
 ```
 
-`reason` is `null` on success, otherwise one of the intake refusals (`bad_json`, `bad_version`, `bad_job_id`, `bad_project`, `bad_task`, `bad_timeout`, `bad_cost`, `bad_tools`, `unauthorized`, `budget_refused`, `attempts_exhausted`) or a run outcome (`timeout_killed`, `cap_killed`, `pi_exit`, `empty_answer`, `no_changes`, `abandoned`, `bridge_error`).
+`reason` is `null` on success, otherwise one of the intake refusals (`bad_json`, `bad_version`, `bad_job_id`, `bad_project`, `bad_task`, `bad_timeout`, `bad_cost`, `bad_tools`, `unauthorized`, `budget_refused`, `attempts_exhausted`) or a run outcome (`timeout_killed`, `cap_killed`, `pi_exit`, `spawn_failed`, `empty_answer`, `no_changes`, `abandoned`, `bridge_error`).
 
 ## Ledger
 

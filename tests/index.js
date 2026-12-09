@@ -8,3 +8,5 @@
 import './intake.test.ts';
 import './bridge.test.ts';
 import './caller.test.ts';
+import './docs.test.ts';
+import './mqtt.test.ts';

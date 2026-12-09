@@ -8,7 +8,7 @@
     "node": ">=24"
   },
   "bin": {
-    "mqtt-req": "bin/mqtt-req"
+    "mqtt-req": "bin/mqtt-req.ts"
   },
   "scripts": {
     "test": "node --test tests/",
@@ -18,6 +18,7 @@
     "mqtt": "5.17.0"
   },
   "devDependencies": {
+    "aedes": "^2.0.0-beta.1",
     "typescript": "^7.0.2"
   }
 }

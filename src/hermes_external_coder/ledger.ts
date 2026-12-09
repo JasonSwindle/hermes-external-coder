@@ -172,6 +172,30 @@ export class Ledger {
     this.#syncedAt = started;
   }
 
+  /**
+   * Flush without occupying the MQTT event loop.
+   *
+   * fsync latency belongs to the storage, not to this code, so the acknowledgement path
+   * awaits the filesystem instead of assuming it is fast.
+   */
+  async syncAsync(): Promise<void> {
+    const started = Date.now();
+    if (this.path === ':memory:') return;
+    for (const file of [this.path, `${this.path}-wal`]) {
+      try {
+        const handle = await fs.promises.open(file, 'r');
+        try {
+          await handle.sync();
+        } finally {
+          await handle.close();
+        }
+      } catch {
+        /* a missing -wal is normal when nothing was written in this transaction */
+      }
+    }
+    this.#syncedAt = started;
+  }
+
   // -- rows --------------------------------------------------------------
 
   get(jobId: string): JobRow | null {
@@ -361,7 +385,7 @@ export class Ledger {
           "UPDATE jobs SET state = 'running', attempts = attempts + 1, claimed_at = ?, " +
             'lease_expires_at = ?, finished_at = NULL, exit_code = NULL, verdict = NULL, ' +
             'reason = NULL, receipt = NULL, cost_usd = 0, tokens_in = 0, tokens_out = 0 ' +
-            'WHERE job_id = ?',
+            "WHERE job_id = ? AND state = 'queued'",
         )
         .run(ts, Number(leaseExpiresAt), jobId);
       return Number(result.changes) === 1;

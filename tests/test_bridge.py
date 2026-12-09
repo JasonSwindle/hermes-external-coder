@@ -27,6 +27,46 @@ def test_duplicate_while_running_is_claimed_once(tmp_path):
     assert receipt_of(client, doc["job_id"])["state"] == "ok"
 
 
+def test_terminal_receipt_waits_for_run_record_and_matches_it(tmp_path):
+    """No terminal receipt while the engine runs, and the receipt is the run record's."""
+    bridge, client, work, _state = make_bridge(tmp_path, env_extra={"STUB_SLEEP": "2"})
+    doc = job()
+    started = time.monotonic()
+    send(bridge, doc)
+    assert run(wait_until(lambda: bridge.spawn_count == 1))
+    time.sleep(1.0)
+    early = [r for r in receipts(client, doc["job_id"]) if r["state"] != "claimed"]
+    assert early == [], "a terminal receipt was published before the engine exited"
+
+    run(settle(bridge, timeout=10.0))
+    assert time.monotonic() - started >= 1.9
+    terminal = [r for r in receipts(client, doc["job_id"]) if r["state"] != "claimed"]
+    assert len(terminal) == 1
+    assert terminal[0]["state"] == "ok", terminal[0]
+    run_path = next((work / "proj" / "logs").glob("*.run.json"))
+    record = json.loads(run_path.read_text(encoding="utf-8"))
+    assert terminal[0]["exit"] == record["exit"]
+    assert terminal[0]["stop_reason"] == record["stop_reason"]
+    assert abs(terminal[0]["seconds"] - record["seconds"]) <= 0.5
+
+
+def test_gate_failure_keeps_error_state_with_record_exit(tmp_path):
+    """The wrapper's gate exit decides state; the record only supplies receipt data."""
+    bridge, client, work, _state = make_bridge(
+        tmp_path, env_extra={"STUB_MODE": "no_changes"})
+    doc = job()
+    send(bridge, doc)
+    run(settle(bridge))
+    terminal = [r for r in receipts(client, doc["job_id"]) if r["state"] != "claimed"]
+    assert len(terminal) == 1
+    receipt = terminal[0]
+    assert (receipt["state"], receipt["reason"]) == ("error", "no_changes")
+    run_path = next((work / "proj" / "logs").glob("*.run.json"))
+    record = json.loads(run_path.read_text(encoding="utf-8"))
+    assert record["exit"] == 0
+    assert receipt["exit"] == record["exit"]
+
+
 def test_duplicate_after_completion_replays_stored_receipt(tmp_path):
     bridge, client, _work, _state = make_bridge(tmp_path)
     doc = job()

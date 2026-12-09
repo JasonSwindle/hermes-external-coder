@@ -1,18 +1,3 @@
-#!/usr/bin/env node
-/**
- * Thin executable shim: resolve the source tree and hand off to caller.main().
- *
- * Node 24 strips TypeScript types on import, so the deployed checkout needs no build
- * step and no installed package.
- */
-
-import { main } from '../src/hermes_external_coder/caller.ts';
-
-main()
-  .then((code) => {
-    process.exitCode = code;
-  })
-  .catch((error) => {
-    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
-    process.exitCode = 1;
-  });
+#!/bin/sh
+# The extensionless name is what /opt/data/scripts/mqtt-req and the lane skills invoke.
+exec node "$(dirname "$0")/mqtt-req.ts" "$@"
