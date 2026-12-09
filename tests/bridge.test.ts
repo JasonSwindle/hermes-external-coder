@@ -197,6 +197,87 @@ test('sweep_refuses_to_walk_from_pid1', async () => {
   assert.equal(refused[refused.length - 1][2].reason, 'not_pid1');
 });
 
+function cmdline(pid: number): string {
+  try {
+    return fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+  } catch {
+    return '';
+  }
+}
+
+/** The process group of a pid, straight from /proc/<pid>/stat. */
+function pgid(pid: number): number {
+  const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+  const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+  return Number(fields[2]);
+}
+
+/** Every process under a live job's wrapper: the wrapper, its worker, and their tools. */
+function stubTree(bridge: Bridge, jobId: string): Set<number> {
+  const pid = bridge.live.get(jobId);
+  const tree = new Set<number>();
+  if (pid === undefined) return tree;
+  tree.add(pid);
+  for (const kid of bridge.descendants(pid)) tree.add(kid);
+  return tree;
+}
+
+test('sweep_spares_a_live_job_whose_worker_runs_in_its_own_session', async () => {
+  // pi-run starts pi with start_new_session, so the job's work is in a second group. The
+  // sweep shielded the wrapper pid and the wrapper's group, and pi's group was neither,
+  // so a sweep triggered by a finishing sibling SIGKILLed a live job: exit 137, pi_exit.
+  const { bridge, client } = makeBridge(makeTmp(), {
+    env_extra: { STUB_MODE: 'nested', STUB_SLEEP: '1.0' },
+  });
+  const doc = job(undefined, 'proj', { timeout_s: 30 });
+  const id = String(doc.job_id);
+  await send(bridge, doc);
+  assert.ok(await waitUntil(() => stubTree(bridge, id).size > 1));
+
+  const tree = stubTree(bridge, id);
+  const wrapper = bridge.live.get(id);
+  const workers = [...tree].filter((pid) => pid !== wrapper);
+  assert.ok(workers.length > 0, 'the stub must start its worker in a session of its own');
+  assert.notEqual(
+    pgid(workers[0]),
+    pgid(wrapper as number),
+    "the fixture must put the worker in a group the wrapper's pid does not name",
+  );
+
+  bridge.sweep_filter = (pid) => tree.has(pid);
+  assert.deepEqual(bridge.sweep({ root_pid: process.pid }), []);
+  for (const pid of workers) assert.ok(bridge.pid_alive(pid), 'the sweep killed a live job');
+
+  await settle(bridge);
+  const receipt = receiptOf(client, id);
+  assert.equal(receipt.state, 'ok', JSON.stringify(receipt));
+  assert.equal(receipt.reason ?? null, null);
+});
+
+test('two_jobs_published_back_to_back_both_finish_ok', async () => {
+  // The first job to finish sweeps; the second is a live job and must survive it. Two jobs
+  // at once is a supported shape, and the sweep is what made it look unsupported.
+  const { bridge, client } = makeBridge(makeTmp(), { env_extra: { STUB_MODE: 'nested' } });
+  // In production the bridge is pid 1 and its walk reaches the whole container; here the
+  // same walk is rooted at the test process, narrowed to the stubs so nothing else under
+  // the runner is a candidate.
+  bridge.sweep_root = process.pid;
+  bridge.sweep_filter = (pid) => cmdline(pid).includes('stubs/pi_run.js');
+  const slow = job(undefined, 'proj', { task: 'take your time sleep=1.2' });
+  const fast = job(undefined, 'proj', { task: 'be quick sleep=0.1' });
+  await send(bridge, slow);
+  assert.ok(await waitUntil(() => bridge.spawn_count === 1));
+  await send(bridge, fast);
+  await settle(bridge, 15.0);
+
+  assert.equal(bridge.spawn_count, 2);
+  assert.ok(bridge.action_count('reaped') >= 1, 'the fast job must have swept');
+  for (const doc of [slow, fast]) {
+    const receipt = receiptOf(client, String(doc.job_id));
+    assert.equal(receipt.state, 'ok', JSON.stringify(receipt));
+  }
+});
+
 test('sweep_reaps_a_live_descendant', async () => {
   const child = spawn(
     process.execPath,

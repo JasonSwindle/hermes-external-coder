@@ -42,7 +42,7 @@ package.json                 the one dependency (mqtt); `npm test` and `npm run 
 
 `node --test tests/` runs the suite from the repository root with no build step and no `PYTHONPATH` — Node 24 strips the types when it loads a `.ts` file. `npm run typecheck` is the check that Node does *not* perform: it runs `tsc --noEmit`, because passing tests say nothing about type correctness when the runtime ignores the annotations.
 
-The Python implementation has been removed from this branch. The only Python left in the tree is `vendor/pi_run.py`, the engine wrapper the container executes — it is third-party code we drive, not our implementation.
+The Python implementation (`bridge.py`, `ledger.py`, `caller.py`, `house.py`) is still in the tree on this branch as the behavioural reference. It is not what runs, and it goes away once the TypeScript bridge has held in production.
 
 ## Contract
 
@@ -94,7 +94,7 @@ mqtt-req --project kanban/workspaces/example --task @.pi-task.md --tools read,ba
 - The broker has **no ACL**: any authenticated client can publish a job, and a job is model spend. A shared secret in the payload is the intended mitigation and is not enforced by default.
 - **Clean session.** A job published while the bridge is down is lost; the caller republishes the same job id for a minute, and the bridge dedupes on it.
 - Scratch workspaces are deleted when their card completes, so run artifacts do not survive. Card-owned directories keep theirs.
-- Untested through this path, and marked [unverified] for that reason: a **git-backed project** (every run so far had `vcs=none`), and **two jobs at once**.
+- Untested through this path: **two live jobs at once** against the same project, and the ledger's spend accounting under contention. Both bridges now carry a suite proof that a finishing job's sweep does not kill its sibling (`tests/bridge.test.ts`, and `tests/test_bridge.py` for the reference implementation); what that proof does not cover is a real container run of two jobs.
 
 ## Provenance
 
@@ -106,6 +106,7 @@ Every claim above can be checked against the code in this repository:
 | lease, attempts, dead-letter, spend counter | `src/hermes_external_coder/ledger.ts` |
 | pid-1 sweep guard | `src/hermes_external_coder/bridge.ts` — `sweep()`, and `tests/bridge.test.ts` |
 | stale lock sweep | `src/hermes_external_coder/bridge.ts` — the stale-lock sweep, and `tests/bridge.test.ts` |
+| the sweep spares a live job's whole tree | `src/hermes_external_coder/bridge.ts` — `sweep()` shields each live job's descendants and their groups, and `tests/bridge.test.ts` |
 | bridge is the only killer | `src/hermes_external_coder/bridge.ts` — the spawn sets `PI_TIMEOUT=0`; termination signals the group |
 | tools allowlisted by the service | `src/hermes_external_coder/config.ts`, and `docker/pi-runner-service.yml` |
 | logging contract | `src/hermes_external_coder/bridge.ts` and `config.ts` — level and format validation, JSON lines |
@@ -113,7 +114,7 @@ Every claim above can be checked against the code in this repository:
 | engine container recipe | `docker/Dockerfile`, following the pi containerization guide[100] |
 | exit codes | `src/hermes_external_coder/caller.ts` |
 
-One claim remains **[unverified]**: that two jobs run correctly at once — the bridge has been observed with three concurrent jobs in the container, but never with two against the same project, and nothing has checked that the ledger's spend accounting holds under contention. The git-backed path, previously listed here as unproven, now has a proof: a card ran pi against a real repository, the run record carried `vcs: git` with a non-empty `changed_paths`, and the project's own gate passed afterwards.
+Two jobs at once was listed here as **[unverified]**, and the sweep was why: a job that finished first killed its sibling's worker, because the shield named the wrapper's process group and pi runs in a session of its own. Both implementations now shield each live job's whole process tree, and the suites assert the outcome rather than the mechanism — two jobs published back to back both return `state: ok`, and a sweep triggered while a job is live leaves that job's tree alive. What is still unverified is a *live* container run of two jobs against the same project, and the ledger's spend accounting under contention. The git-backed path, previously listed here as unproven, has a proof: a card ran pi against a real repository, the run record carried `vcs: git` with a non-empty `changed_paths`, and the project's own gate passed afterwards.
 
 ## License
 

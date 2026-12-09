@@ -8,6 +8,10 @@
  *   timeout  write status, sleep; finalise on SIGTERM
  *   never    ignore SIGTERM, sleep forever (the bridge must escalate to SIGKILL)
  *   fork     detach a grandchild, record its pid, exit 0
+ *   nested   run the work in a session of its own and wait for it, like pi-run does
+ *
+ * A task file containing `sleep=<seconds>` overrides STUB_SLEEP for that job, so one job
+ * can outlive a sibling that finishes and sweeps.
  */
 
 import * as fs from 'node:fs';
@@ -15,12 +19,25 @@ import * as path from 'node:path';
 import { spawn } from 'node:child_process';
 
 const MODE = process.env.STUB_MODE || 'ok';
-const SLEEP = Number(process.env.STUB_SLEEP || '0.05');
+const ENV_SLEEP = Number(process.env.STUB_SLEEP || '0.05');
 const COST = Number(process.env.STUB_COST || '0.0');
 const PEAK = Number(process.env.STUB_PEAK_COST || '0.0');
 
 let argv = process.argv.slice(2);
 if (argv[0] === 'run') argv = argv.slice(1);
+
+function jobSleep() {
+  const taskFile = argv[1];
+  if (!taskFile) return ENV_SLEEP;
+  try {
+    const match = fs.readFileSync(taskFile, 'utf8').match(/sleep=([0-9.]+)/);
+    return match ? Number(match[1]) : ENV_SLEEP;
+  } catch {
+    return ENV_SLEEP;
+  }
+}
+
+const SLEEP = jobSleep();
 const PROJECT = path.resolve(argv[0] || '.');
 const LOGDIR = path.join(PROJECT, 'logs');
 fs.mkdirSync(LOGDIR, { recursive: true });
@@ -125,7 +142,17 @@ if (MODE === 'fork') {
   process.exit(0);
 }
 
-if (MODE === 'never') {
+if (MODE === 'nested') {
+  // pi-run starts pi with start_new_session=True, so the worker and its tools live in a
+  // process group the wrapper's pid says nothing about. The wrapper waits for it and
+  // carries its exit code, as the real wrapper does with the real pi.
+  const kid = spawn(process.execPath, [process.argv[1], ...process.argv.slice(2)], {
+    detached: true,
+    stdio: 'ignore',
+    env: { ...process.env, STUB_MODE: 'ok', STUB_SLEEP: String(SLEEP) },
+  });
+  kid.on('exit', (code, signal) => process.exit(code ?? (signal ? 137 : 1)));
+} else if (MODE === 'never') {
   setTimeout(() => process.exit(0), 30_000);
 } else if (MODE === 'cap' || MODE === 'timeout') {
   setTimeout(() => process.exit(143), 30_000);

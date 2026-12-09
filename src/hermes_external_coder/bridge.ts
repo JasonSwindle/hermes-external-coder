@@ -1213,8 +1213,21 @@ export class Bridge {
     for (const parent of ancestors(process.pid)) shield.add(parent);
     const livePids = new Set(this.live.values());
     for (const pid of livePids) shield.add(pid);
-    const liveGroups = new Set<number>();
+    // The wrapper starts the real worker with start_new_session=True (pi_run.py), so the
+    // wrapper's group says nothing about where the job's processes live. Protect each live
+    // job's tree: shielding only the recorded pid and its group classified a running job's
+    // worker as an orphan, and any job that finished first SIGKILLed its sibling.
+    const liveTree = new Set<number>();
     for (const pid of livePids) {
+      try {
+        for (const kid of this.descendants(pid)) liveTree.add(kid);
+      } catch {
+        /* a /proc race must not disarm the shield */
+      }
+    }
+    for (const pid of liveTree) shield.add(pid);
+    const liveGroups = new Set<number>();
+    for (const pid of [...livePids, ...liveTree]) {
       try {
         liveGroups.add(pgidOf(pid));
       } catch {
