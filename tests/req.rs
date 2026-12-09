@@ -681,20 +681,25 @@ async fn a_claimed_receipt_stops_republishing() {
     );
 }
 
-// -- argv[0] dispatch -------------------------------------------------------
+// -- argv[0] dispatch and usage before configuration ------------------------
+
+#[cfg(unix)]
+fn mqtt_req_symlink(root: &TempRoot) -> PathBuf {
+    let link = root.path().join("mqtt-req");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_external-coder"), &link)
+        .expect("create mqtt-req symlink");
+    link
+}
 
 #[cfg(unix)]
 #[test]
 fn a_symlink_named_mqtt_req_runs_the_client_without_bridge_env() {
     let root = TempRoot::new("argv0");
-    let link = root.path().join("mqtt-req");
-    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_external-coder"), &link)
-        .expect("create mqtt-req symlink");
+    let link = mqtt_req_symlink(&root);
 
     let output = Command::new(&link)
         .arg("--help")
-        .env_remove("MQTT_HOST")
-        .env_remove("MQTT_PORT")
+        .env_clear()
         .output()
         .expect("run mqtt-req");
 
@@ -709,6 +714,127 @@ fn a_symlink_named_mqtt_req_runs_the_client_without_bridge_env() {
         !stderr.contains("MQTT_HOST is required"),
         "bridge body ran instead of the client: {stderr}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_bare_mqtt_req_symlink_prints_client_usage() {
+    let root = TempRoot::new("argv0-bare");
+    let link = mqtt_req_symlink(&root);
+
+    let output = Command::new(&link)
+        .env_clear()
+        .output()
+        .expect("run bare mqtt-req");
+
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    assert!(
+        stdout.contains("usage: mqtt-req"),
+        "client usage was not printed: {stdout}"
+    );
+    let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
+    assert!(
+        !stderr.contains("MQTT_HOST is required"),
+        "bridge config ran instead of the client usage: {stderr}"
+    );
+}
+
+#[test]
+fn bare_external_coder_prints_dispatch_usage_without_config() {
+    let output = Command::new(env!("CARGO_BIN_EXE_external-coder"))
+        .env_clear()
+        .output()
+        .expect("run bare external-coder");
+
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    assert!(
+        stdout.contains("usage: external-coder {bridge,req,run}"),
+        "dispatch usage was not printed: {stdout}"
+    );
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn external_coder_help_prints_dispatch_usage_without_config() {
+    for flag in ["--help", "-h"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_external-coder"))
+            .arg(flag)
+            .env_clear()
+            .output()
+            .expect("run external-coder help");
+
+        assert_eq!(output.status.code(), Some(0), "flag: {flag}");
+        let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+        assert!(
+            stdout.contains("usage: external-coder {bridge,req,run}"),
+            "dispatch usage was not printed for {flag}: {stdout}"
+        );
+        assert!(output.stderr.is_empty(), "flag: {flag}");
+    }
+}
+
+#[test]
+fn req_subcommand_help_and_bare_invocation_print_client_usage() {
+    for args in [&[][..], &["--help"][..]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_external-coder"))
+            .arg("req")
+            .args(args)
+            .env_clear()
+            .output()
+            .expect("run external-coder req");
+
+        assert_eq!(output.status.code(), Some(0), "args: {args:?}");
+        let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+        assert!(
+            stdout.contains("usage: mqtt-req"),
+            "client usage was not printed: {stdout}"
+        );
+        assert!(output.stderr.is_empty(), "args: {args:?}");
+    }
+}
+
+#[test]
+fn bridge_help_prints_usage_without_config() {
+    let output = Command::new(env!("CARGO_BIN_EXE_external-coder"))
+        .args(["bridge", "--help"])
+        .env_clear()
+        .output()
+        .expect("run external-coder bridge help");
+
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    assert!(stdout.contains("usage: external-coder bridge"), "{stdout}");
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn missing_bridge_config_names_the_variable_and_mode() {
+    let output = Command::new(env!("CARGO_BIN_EXE_external-coder"))
+        .arg("bridge")
+        .env_clear()
+        .output()
+        .expect("run external-coder bridge");
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
+    assert!(stderr.contains("MQTT_HOST"), "{stderr}");
+    assert!(stderr.contains("bridge"), "{stderr}");
+}
+
+#[test]
+fn missing_req_config_names_the_variable_and_mode() {
+    let output = Command::new(env!("CARGO_BIN_EXE_external-coder"))
+        .args(["req", "--project", "proj", "--task", "task"])
+        .env_clear()
+        .output()
+        .expect("run external-coder req");
+
+    assert_eq!(output.status.code(), Some(4));
+    let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
+    assert!(stderr.contains("MQTT_HOST"), "{stderr}");
+    assert!(stderr.contains("req"), "{stderr}");
 }
 
 #[test]

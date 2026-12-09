@@ -5,6 +5,12 @@ use pi_mqtt_bridge::bridge_run;
 use pi_mqtt_bridge::caller;
 
 const DISPATCH_USAGE: &str = "usage: external-coder {bridge,req,run} [args...]";
+const BRIDGE_USAGE: &str = "usage: external-coder bridge";
+const RUN_USAGE: &str = "usage: external-coder run";
+
+fn is_help(argument: Option<&str>) -> bool {
+    matches!(argument, Some("-h") | Some("--help"))
+}
 
 #[tokio::main]
 async fn main() {
@@ -25,25 +31,36 @@ async fn dispatch(argv: &[String]) -> i32 {
         return caller::main(&argv[1..]).await;
     }
 
-    // `external-coder` and any unusual rename use subcommand mode.
-    let subcommand = match argv.get(1) {
-        Some(subcommand) => subcommand.as_str(),
-        None => {
-            eprintln!("{}", DISPATCH_USAGE);
-            return 2;
+    // `external-coder` and any unusual rename use subcommand mode. Handle the
+    // mode and its usage before touching the environment.
+    let subcommand = match argv.get(1).map(String::as_str) {
+        Some(subcommand) if !is_help(Some(subcommand)) => subcommand,
+        _ => {
+            println!("{}", DISPATCH_USAGE);
+            return 0;
         }
     };
 
     match subcommand {
-        "bridge" => match bridge_run::run().await {
-            Ok(()) => 0,
-            Err(error) => {
-                eprintln!("pi-mqtt-bridge: {error}");
-                1
+        "bridge" => {
+            if is_help(argv.get(2).map(String::as_str)) {
+                println!("{}", BRIDGE_USAGE);
+                return 0;
             }
-        },
+            match bridge_run::run().await {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("pi-mqtt-bridge: {error}");
+                    1
+                }
+            }
+        }
         "req" => caller::main(&argv[2..]).await,
         "run" => {
+            if is_help(argv.get(2).map(String::as_str)) {
+                println!("{}", RUN_USAGE);
+                return 0;
+            }
             eprintln!("external-coder: run is not implemented yet");
             2
         }

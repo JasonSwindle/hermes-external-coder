@@ -833,7 +833,7 @@ pub async fn async_main(args: CallerArgs) -> i32 {
     let cfg = match Config::from_env_with(args.host.clone(), port) {
         Ok(cfg) => cfg,
         Err(error) => {
-            let _ = writeln!(io.err, "mqtt-req: cannot connect: {}", error);
+            let _ = writeln!(io.err, "mqtt-req: req: {}", error);
             return 4;
         }
     };
@@ -852,6 +852,11 @@ pub async fn async_main(args: CallerArgs) -> i32 {
 
 /// Parse argv, handle help/usage, then run. Returns the process exit code.
 pub async fn main(argv: &[String]) -> i32 {
+    if argv.is_empty() {
+        println!("{}", usage());
+        return 0;
+    }
+
     let (args, help) = match parse_args(argv) {
         Ok(parsed) => parsed,
         Err(error) => {

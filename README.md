@@ -40,6 +40,11 @@ mqtt-req --project P --task T         # argv[0] selects client mode
 mqtt-req job.json
 ```
 
+A bare `external-coder`, `external-coder --help` / `-h` prints the dispatch usage
+and exits 0. A bare `mqtt-req` (or `external-coder req`) and its `--help` print
+the client usage and exit 0. Usage is handled before any configuration is read;
+configuration errors name both the variable and the mode that needed it.
+
 `req` accepts `--project`, `--task` (literal or `@file`), `--tools`, `--timeout`,
 `--max-cost`, `--job-file`, `--token`, `--quiet-claimed`, `--host`, `--port`,
 `-h/--help`, and one bare positional job file. It validates before connecting,
@@ -138,8 +143,8 @@ then replays `claimed` rather than spawning again.
 
 ## Tests
 
-`cargo test` needs no broker and no engine: 65 tests across validation, receipt
-shape, ledger dedupe, the intake decision, and the 16 client acceptance tests in
+`cargo test` needs no broker and no engine: 73 tests across validation, receipt
+shape, ledger dedupe, the intake decision, and the 24 client acceptance tests in
 `tests/req.rs` (the fake transport is an in-memory broker, so ordering, the
 republish cap and the retained clear are asserted from an observed event log). Temp directories are made by hand
 under `std::env::temp_dir()` (no `tempfile` dependency) and removed on drop.

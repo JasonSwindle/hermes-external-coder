@@ -11,12 +11,12 @@ use rumqttc::v5::mqttbytes::QoS;
 use rumqttc::v5::{AsyncClient, Event, Incoming, MqttOptions};
 
 use crate::bridge::Bridge;
-use crate::config::Config;
+use crate::config::{Config, ConfigError};
 use crate::ledger::Ledger;
 use crate::JOB_TOPIC;
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let cfg = Config::from_env()?;
+    let cfg = Config::from_env().map_err(|error| ConfigError(format!("bridge: {error}")))?;
     std::fs::create_dir_all(&cfg.state_dir)?;
     let ledger = Ledger::open(&cfg.state_dir.join("ledger.db"))?;
 
