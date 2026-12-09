@@ -446,7 +446,7 @@ pub fn normalise_numbers(value: &Value) -> Value {
 /// A v4 UUID. `uuid`'s v4 feature would add a second `getrandom` generation to
 /// the lockfile, so read the kernel's random bytes and set the version/variant
 /// bits here instead.
-fn uuid4() -> String {
+pub(crate) fn uuid4() -> String {
     let mut bytes = [0u8; 16];
     let random = std::fs::File::open("/dev/urandom")
         .and_then(|mut file| {

@@ -750,7 +750,7 @@ fn bare_external_coder_prints_dispatch_usage_without_config() {
     assert_eq!(output.status.code(), Some(0));
     let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
     assert!(
-        stdout.contains("usage: external-coder {bridge,req,run}"),
+        stdout.contains("usage: external-coder {bridge,req,run,status,parse}"),
         "dispatch usage was not printed: {stdout}"
     );
     assert!(output.stderr.is_empty());
@@ -768,7 +768,7 @@ fn external_coder_help_prints_dispatch_usage_without_config() {
         assert_eq!(output.status.code(), Some(0), "flag: {flag}");
         let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
         assert!(
-            stdout.contains("usage: external-coder {bridge,req,run}"),
+            stdout.contains("usage: external-coder {bridge,req,run,status,parse}"),
             "dispatch usage was not printed for {flag}: {stdout}"
         );
         assert!(output.stderr.is_empty(), "flag: {flag}");
@@ -848,7 +848,7 @@ fn an_unknown_subcommand_on_external_coder_is_exit_two() {
 }
 
 #[test]
-fn run_is_still_unimplemented() {
+fn run_without_arguments_is_a_usage_error() {
     let output = Command::new(env!("CARGO_BIN_EXE_external-coder"))
         .arg("run")
         .output()
@@ -856,6 +856,6 @@ fn run_is_still_unimplemented() {
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(
         String::from_utf8(output.stderr).unwrap(),
-        "external-coder: run is not implemented yet\n"
+        "external-coder: usage: external-coder run <project-dir> <task-file|-> [--dry-run]\n"
     );
 }

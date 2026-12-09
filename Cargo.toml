@@ -17,3 +17,4 @@ tokio = { version = "=1.41.1", features = ["rt-multi-thread", "macros", "process
 serde = { version = "=1.0.215", features = ["derive"] }
 serde_json = "=1.0.133"
 uuid = "=1.11.0"
+libc = "0.2"

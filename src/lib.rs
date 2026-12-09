@@ -12,6 +12,7 @@ pub mod engine;
 pub mod intake;
 pub mod ledger;
 pub mod receipt;
+pub mod run;
 pub mod validate;
 
 /// Jobs arrive here, QoS 1, never retained.

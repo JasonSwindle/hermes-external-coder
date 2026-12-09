@@ -1,10 +1,11 @@
-//! One binary, two entry points: `external-coder {bridge,req,run}` and the
+//! One binary: `external-coder {bridge,req,run,status,parse}` and the
 //! compatibility name `mqtt-req` (argv[0]) which is always the client.
 
 use pi_mqtt_bridge::bridge_run;
 use pi_mqtt_bridge::caller;
+use pi_mqtt_bridge::run;
 
-const DISPATCH_USAGE: &str = "usage: external-coder {bridge,req,run} [args...]";
+const DISPATCH_USAGE: &str = "usage: external-coder {bridge,req,run,status,parse} [args...]";
 const BRIDGE_USAGE: &str = "usage: external-coder bridge";
 const RUN_USAGE: &str = "usage: external-coder run";
 
@@ -61,9 +62,10 @@ async fn dispatch(argv: &[String]) -> i32 {
                 println!("{}", RUN_USAGE);
                 return 0;
             }
-            eprintln!("external-coder: run is not implemented yet");
-            2
+            run::main(&argv[2..]).await
         }
+        "status" => run::status_main(&argv[2..]),
+        "parse" => run::parse_main(&argv[2..]),
         _ => {
             eprintln!("{}", DISPATCH_USAGE);
             2

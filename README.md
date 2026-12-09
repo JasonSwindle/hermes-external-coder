@@ -3,8 +3,8 @@
 A time-boxed proof that a Rust bridge can take over the TypeScript bridge's job
 intake: subscribe to `pi/jobs` over MQTT v5, validate, write a ledger row, spawn
 the engine under a deadline, publish a receipt. The first Rust port card adds the
-`mqtt-req` client; the `run` subcommand, images and cutover are deliberately
-**not** implemented.
+`mqtt-req` client; the second adds the `run` engine driver that replaces
+`vendor/pi_run.py`; images and cutover are still out of scope.
 
 ## Layout
 
@@ -20,11 +20,13 @@ src/engine.rs       task file + pi-run spawn + deadline kill
 src/bridge.rs       MQTT publishes and the per-job task
 src/bridge_run.rs   v5 connect, subscribe, event-loop poll
 src/caller.rs       mqtt-req client, argv parsing, transport abstraction
+src/run.rs          pi-run v5 port: lock, spawn, status/run/trace, gates
 src/main.rs         argv[0] and subcommand dispatch
 tests/intake.rs     one test per reason code, orderings, redelivery
 tests/ledger.rs     in-memory ledger behaviour
 tests/receipt.rs    receipt shape, messages, topics
 tests/req.rs        client exit codes, ordering, republish cap, retained clear
+tests/run.rs        run argv/env/files, event fold, gates, lock and signals
 ```
 
 ## Invocation
@@ -35,7 +37,9 @@ named `mqtt-req`:
 ```
 external-coder bridge                 # the long-running MQTT bridge
 external-coder req --project P --task T
-external-coder run                    # not implemented yet (exit 2)
+external-coder run P task.md [--dry-run]
+external-coder status P
+external-coder parse stream.jsonl
 mqtt-req --project P --task T         # argv[0] selects client mode
 mqtt-req job.json
 ```
@@ -58,7 +62,33 @@ Exit codes: `0` success receipt, `1` error receipt, `2` usage or job-file error,
 subscribe / publish failure, or missing broker configuration. A validation
 refusal prints only `mqtt-req: <reason code>` and publishes nothing.
 
-Line counts (hand-written, `wc -l`): `src/` 1196, `tests/` 711, total 1907.
+Line counts (hand-written, `wc -l`): `src/` 4525, `tests/` 2429, total 6954.
+
+## `run`: the pi-run v5 port
+
+`external-coder run <project> <task-file|-> [--dry-run]` is a behavioural port of
+`vendor/pi_run.py`. It writes the same `logs/pi-<stamp>.{jsonl,status.json,out,diag,run.json}`
+files, passes the same argv to `pi` (`-p`, task, `--mode json`, model, optional
+`--tools`, session flag), and uses the same preflight order, DeepSeek credential
+rule, atomic-mkdir lock, event fold, usage/cost arithmetic, git change
+measurement, status cadence and gate chain. The status document deliberately has
+no `cost` key, exactly like the reference, so the bridge's live-cost reader sees
+0 until the run record lands.
+
+Exit codes are the wrapper's: 2 usage/bad input, 3 credential, 4 lock held,
+5 timeout, 6 pi failed/incomplete/unmeasurable, 7 empty answer, 8 no change under
+`PI_REQUIRE_EDITS=1`, 9 aborted/error, 10 length. `status` prints the newest
+status file; `parse` replays a stream and exits with its verdict (0/9/10).
+
+SIGINT/SIGTERM set an atomic flag; the loop kills pi's process group and the
+descendant snapshot, finishes the record, and the lock guard removes the lock in
+`Drop`. SIGKILL cannot be caught, so a SIGKILLed wrapper leaves `.pi-run.lock`
+behind, as the reference does.
+
+**Accepted delta:** `refresh_trace_dashboard` is not ported. The reference runs
+`$HOME/.pi/.../trace_to_html.py` through `sys.executable`; doing that here would
+reintroduce the Python dependency. The operator decides whether to port the
+renderer separately. This is the only intentional behavioural difference.
 
 ## Crates and why
 
@@ -70,6 +100,7 @@ Line counts (hand-written, `wc -l`): `src/` 1196, `tests/` 711, total 1907.
 | `serde =1.0.215` | `Serialize` for the receipt struct, which also pins key order. |
 | `serde_json =1.0.133` | Job documents and receipt JSON. |
 | `uuid =1.11.0` | The TS `canonicalUuid4` is parse + version-nibble + lowercase-hyphenated output. `Uuid::parse_str`, `get_version_num` and `Display` do exactly that in three lines and reject the same malformed spellings; a hand-rolled hex parser would be ~30 lines of the same check. |
+| `libc =0.2` | The `run` driver needs `kill`/`killpg`, `gmtime_r`, `poll` and `access`; 0.2.191 was already in the lockfile as a transitive dependency. No other crate was added. |
 
 `Cargo.lock` now exists: the operator's host `cargo build` wrote it, and it is
 committed. The exact `=` pins are what made that first lock deterministic. A
