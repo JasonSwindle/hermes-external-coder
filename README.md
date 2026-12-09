@@ -116,11 +116,16 @@ The case list follows `/work/repo/tests/intake.test.ts`, including
 allowlist, `@rel` inside the project being accepted, and `../` escaping being
 refused.
 
-## Operator gates — observed on the host
+## Operator gates — host compile/tests, then a live local smoke run
 
 The authoring container has no rustc or cargo, so **nothing here was compiled by
-the author.** The operator's gate ran the commands on the host with
-rustc/cargo/clippy 1.83.0 and observed:
+the author.** Two things ran elsewhere: the operator's compile/test gate, then a
+live smoke run against a local broker.
+
+### Compile/test gate (host)
+
+The operator's gate ran the commands on the host with rustc/cargo/clippy 1.83.0
+and observed:
 
 ```
 $ cargo test
@@ -145,23 +150,85 @@ error: deref which would be done by auto-deref
 Run 1: the test suite and release build were green, with one `explicit-auto-deref` lint.
 The clippy fix for `src/main.rs` broke the build (`Bytes::as_bytes`, caught on the host); the revert restored it.
 Run 3: tests and build were green, with one `field_reassign_with_default` lint, fixed as suggested.
-No broker, engine or receipt round trip ran in any of this.
+The compile/test gate involved no broker, engine or receipt round trip.
 
 `cargo fmt --check` has also **not** been run (no rustfmt here), so treat
 formatting as hand-written rather than rustfmt-clean. `Cargo.lock` was written by
 the host build and is committed; later gates can use `--locked`.
 
-## What could not be verified here
+### Live smoke run (local mosquitto)
 
-- **A local compile/test/clippy run.** The gate above ran on the host, not here;
-  the lint fix made after that report has not itself been compiled. Signatures
-  were read from the real crate sources, not guessed.
-- **v5 broker interaction**: CONNECT properties, SUBACK, QoS 1 PUBACK, and the
-  retained publish/replay round trip. None of it ran.
-- **The engine spawn**: argv, cwd, env, stderr redirection, timeout kill and exit
-  code mapping. `/opt/pi-runner/pi_run.py` is not present here.
-- **The receipt round trip**: publish, retain, caller read and clear.
-- **WAL on a real ledger file** (only in-memory SQLite was reasoned about).
+A local mosquitto 2.0.20, built from source and listening on plain TCP at
+`127.0.0.1:18883` with anonymous access, stood in for the production broker. The
+release binary ran against it; the Python `caller` in `/opt/work/pi-runner` was
+the client, and `PI_RUN` pointed at a stand-in binary. The broker log (`-v`, MQTT
+5 enabled) showed:
+
+```
+New client connected from 127.0.0.1:59950 as pi-bridge-255827 (p5, c1, k30).
+Sending CONNACK to pi-bridge-255827 (0, 0)
+Received SUBSCRIBE from pi-bridge-255827
+	pi/jobs (QoS 1)
+Sending SUBACK to pi-bridge-255827
+Received PUBLISH from pi-bridge-255827 (d0, q1, r1, m2, 'pi/results/<id>', ... (228 bytes))
+Received PINGREQ from pi-bridge-255827 / Sending PINGRESP
+```
+
+`p5` is protocol level 5 and `c1` is clean start, so the v5 connect worked
+against a real broker. Every terminal receipt went out retained (`r1`), and the
+caller cleared each with a 0-byte retained publish, as the TS contract expects.
+
+Five jobs, five receipts read by the caller (client = `/opt/work/pi-runner`
+caller, engine = `PI_RUN` pointed at a stand-in binary):
+
+| case | PI_RUN | receipt |
+|---|---|---|
+| success | `/bin/true` (exit 0) | `state ok, reason null, exit 0, message "completed"` |
+| engine failed | `/bin/false` (exit 1) | `state error, reason pi_exit, exit 1, "pi-run returned nonzero (exit 1)"` |
+| deadline | `/usr/bin/yes` (never exits), `timeout_s=3` | `state error, reason timeout_killed, exit 137, "deadline passed; process group signalled (exit 137)", seconds 3.005` |
+| spawn failed | `/opt/nope/pi_run.py` | `state error, reason spawn_failed, exit 0, "spawn /opt/nope/pi_run.py: No such file or directory (os error 2)"` |
+| refusal | project dir absent | `state error, reason bad_project, exit 0, "project is not a directory under the work root"` |
+
+No `yes` process survived the kill (checked with `pgrep`). The ledger after all
+five rows read:
+
+```
+ok               None              0
+error            bad_project       0
+error            pi_exit           1
+error            timeout_killed    137
+error            spawn_failed      0
+```
+
+The task file was materialised at `STATE_DIR/tasks/<job_id>.md` with the job's
+task text. So the smoke did exercise v5 connect and subscribe, QoS 1 publishes
+and the retained receipt round trip, all five receipt outcomes above, the
+deadline kill of the direct child, and task-file materialisation. It did **not**
+exercise the rest of the bridge; the next section is explicit about that.
+
+## What is still unverified
+
+- **Real pi-run.** The smoke's engine was a stand-in binary, so pi's own argv
+  semantics, its run record, and how it behaves under the bridge's kill remain
+  unexercised.
+- **argv / cwd / env of the child.** A stand-in that ignores them cannot make
+  them observable; only the task file on disk and the exit codes were observed.
+- **Session expiry 0.** It is set in the CONNECT properties (and the broker
+  accepted the connection), but mosquitto's log does not show the property, so
+  *that it was zero* is asserted by the code, not observed on the wire.
+- **Redelivery** (both live-row and terminal). It is covered by
+  `tests/intake.rs` only; the live run used the caller once per job, so no
+  duplicate was replayed against the broker.
+- **The real production broker.** The smoke used a local mosquitto, not
+  `mqtt.intra.swindle.casa`; auth, ACLs and the deployed bridge's concurrent
+  subscription were not involved.
+- **A local compile/test/clippy run.** The gate was re-run on this final tree on
+  the host, after the `field_reassign_with_default` fix: `cargo test` passed all
+  49 tests (33 + 7 + 9, no warnings), `cargo build --release` succeeded, and
+  `cargo clippy -- -D warnings` and `cargo clippy --all-targets -- -D warnings`
+  both exited 0. Those results were observed on the host, not here; only
+  `cargo fmt` remains unobserved here. Signatures were read from the real crate
+  sources, not guessed.
 - `cargo fmt` in practice; clippy was run by the operator's gate, not here.
 
 ## Verified against the crate source, and rough edges
@@ -174,7 +241,10 @@ the host build and is committed; later gates can use `--locked`.
   `rumqttc::QoS` (that one is the v4 type).
 - The deadline kill signals the direct child only. Signalling the whole process
   group needs `libc`/`nix`, which the card did not allow; `sweep` is out of
-  scope, so orphaned descendants are a known gap.
+  scope, so orphaned descendants are a known gap. The smoke's deadline case
+  returned `exit 137` and left no `yes` behind, but `timeout_killed` renders
+  "process group signalled", copied from the TS `reasonMessage`; that wording is
+  ahead of the behaviour because only the direct child is killed.
 - `serde_json` rejects numeric literals that overflow to infinity (e.g. `1e400`)
   as a parse error, so that becomes `bad_json`; JavaScript's `JSON.parse` yields
   `Infinity`, which the TS validator calls `bad_cost`. Extremely unlikely in
