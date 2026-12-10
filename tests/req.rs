@@ -158,7 +158,7 @@ impl FakeBroker {
                     topic,
                     payload,
                     retain,
-                } if topic == "pi/jobs" => Some((payload.clone(), *retain)),
+                } if topic == "coder/jobs" => Some((payload.clone(), *retain)),
                 _ => None,
             })
             .collect()
@@ -198,7 +198,7 @@ impl Transport for FakeBroker {
             retain,
         });
 
-        if topic != "pi/jobs" {
+        if topic != "coder/jobs" {
             return Ok(());
         }
 
@@ -226,7 +226,7 @@ impl Transport for FakeBroker {
         // The bridge canonicalises the id, so a job file with an upper-case or
         // braced uuid meets the receipt on the lower-case topic.
         let canonical = canonical_uuid4(&job_id).unwrap_or_else(|| job_id.clone());
-        let result_topic = format!("pi/results/{}", canonical);
+        let result_topic = format!("coder/results/{}", canonical);
         // A receipt can only reach us if the subscription was registered first.
         if !state.subscriptions.contains(&result_topic) {
             return Ok(());
@@ -413,7 +413,7 @@ async fn the_client_subscribes_on_the_canonical_job_id() {
     assert!(
         broker.log().iter().any(|entry| matches!(
             entry,
-            LogEntry::Subscribe { topic } if topic == &format!("pi/results/{}", UUID4)
+            LogEntry::Subscribe { topic } if topic == &format!("coder/results/{}", UUID4)
         )),
         "subscribe used a non-canonical topic: {:?}",
         broker.log()
@@ -552,7 +552,7 @@ async fn a_refused_publish_is_exit_four() {
     assert_eq!(
         log.first(),
         Some(&LogEntry::Subscribe {
-            topic: format!("pi/results/{}", UUID4),
+            topic: format!("coder/results/{}", UUID4),
         }),
         "observed log was {log:?}"
     );
@@ -593,10 +593,10 @@ async fn a_receipt_that_arrives_on_publish_is_not_missed() {
         &log[..2],
         &[
             LogEntry::Subscribe {
-                topic: format!("pi/results/{}", UUID4)
+                topic: format!("coder/results/{}", UUID4)
             },
             LogEntry::Publish {
-                topic: "pi/jobs".to_string(),
+                topic: "coder/jobs".to_string(),
                 payload: job_bytes(&job),
                 retain: false,
             },
@@ -653,7 +653,7 @@ async fn the_terminal_receipt_is_cleared_retained_with_an_empty_payload() {
     assert_eq!(
         log[clear_at],
         LogEntry::Publish {
-            topic: format!("pi/results/{}", UUID4),
+            topic: format!("coder/results/{}", UUID4),
             payload: Vec::new(),
             retain: true,
         }
@@ -971,6 +971,12 @@ fn missing_req_config_names_the_variable_and_mode() {
     let output = Command::new(env!("CARGO_BIN_EXE_external-coder"))
         .args(["req", "--project", "proj", "--task", "task"])
         .env_clear()
+        // Keep the box's broker file out of the test: an unreadable env file
+        // must leave MQTT_HOST unset rather than connecting to a live broker.
+        .env(
+            "EXTERNAL_CODER_ENV_FILE",
+            "/nonexistent/external-coder-test.env",
+        )
         .output()
         .expect("run external-coder req");
 

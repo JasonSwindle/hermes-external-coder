@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use tokio::sync::Notify;
 
 use crate::client::{AckHandle, Client, Message};
-use crate::JOB_TOPIC;
+use crate::config::Topics;
 
 type AckProbe = Arc<dyn Fn(&Message) + Send + Sync>;
 
@@ -103,7 +103,7 @@ impl StubClient {
         Self::new(job, Some(events_path.into()))
     }
 
-    /// A stub that delivers `job` once as a retained `pi/jobs` message.
+    /// A stub that delivers `job` once as a retained job-topic message.
     pub fn deliver_retained(job: impl Into<Vec<u8>>) -> Self {
         Self::build(job, None, true)
     }
@@ -333,9 +333,11 @@ impl Client for StubClient {
             if let Some(pending) = pending {
                 let state = Arc::clone(&self.state);
                 let ack: AckHandle = Arc::new(move || state.record_ack());
-                let topic = pending
-                    .topic
-                    .unwrap_or_else(|| JOB_TOPIC.to_string());
+                let topic = pending.topic.unwrap_or_else(|| {
+                    Topics::from_env()
+                        .unwrap_or_default()
+                        .job_topic
+                });
                 return Some(Message::new(topic, pending.payload, pending.retained).with_ack(ack));
             }
             if timeout_ms > 0 {

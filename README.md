@@ -1,6 +1,6 @@
 # external-coder
 
-The box's coding lane, as one self-contained binary. It subscribes to `pi/jobs` over MQTT v5, validates, writes a ledger row, spawns the pi engine under a deadline and publishes a receipt; the same file is the `req` client callers use to submit work, and the `run` engine driver that replaces `vendor/pi_run.py`. No Python, no Node, no runtime libc.
+The box's coding lane, as one self-contained binary. It subscribes to the configured job topic over MQTT v5 (default `coder/jobs`), validates, writes a ledger row, spawns the pi engine under a deadline and publishes a receipt; the same file is the `req` client callers use to submit work, and the `run` engine driver that replaces `vendor/pi_run.py`. No Python, no Node, no runtime libc.
 
 Status: deployed. The container `external-coder` has run `hermes-external-coder:0.1.0` since 2026-12-10, serving cards. What stays behind as the revert is named under [Rollback](#rollback).
 
@@ -8,7 +8,7 @@ Status: deployed. The container `external-coder` has run `hermes-external-coder:
 
 ```
 Cargo.toml          exact `=` pins only
-src/lib.rs          shared constants
+src/lib.rs          shared limits
 src/config.rs       env parsing, fail-at-startup
 src/logging.rs      access/JSON action lines for the container
 src/validate.rs     port of TypeScript validateJob + canonicalUuid4
@@ -83,14 +83,16 @@ mqtt-req job.json
 
 A bare `external-coder`, `external-coder --help` / `-h` prints the dispatch usage
 and exits 0. A bare `mqtt-req` (or `external-coder req`) and its `--help` print
-the client usage and exit 0. Usage is handled before any configuration is read;
-configuration errors name both the variable and the mode that needed it.
+the client usage and exit 0. Usage is handled before any broker configuration is
+read; help resolves only the topic variables, so it works without credentials.
+Configuration errors name both the variable and the mode that needed it.
 
 `req` accepts `--project`, `--task` (literal or `@file`), `--tools`, `--timeout`,
 `--max-cost`, `--job-file`, `--token`, `--quiet-claimed`, `--host`, `--port`,
 `-h/--help`, and one bare positional job file. It validates before connecting,
-subscribes to `pi/results/<canonical job_id>` (waiting for the SUBACK), then
-publishes to `pi/jobs` at QoS 1. The same bytes are republished every 10 s, at
+subscribes to `<RESULT_PREFIX><canonical job_id>` (waiting for the SUBACK), then
+publishes to `JOB_TOPIC` at QoS 1. With no overrides those are
+`coder/results/<id>` and `coder/jobs`. The same bytes are republished every 10 s, at
 most **6** times (7 publishes total), until a claimed or terminal receipt arrives.
 A terminal receipt is cleared with a 0-byte retained publish before it is printed.
 
@@ -157,10 +159,13 @@ topic is cleared with a 0-byte publish. At startup the bridge probes that topic;
 if a heartbeat younger than `HEARTBEAT_STALE_S` is there, it waits (in 2 s steps)
 for it to go stale before taking over, and with `--force` it starts immediately.
 
-`JOB_TOPIC` and `HEARTBEAT_TOPIC` exist so a second bridge can run beside the
-deployed one without stealing its jobs or fighting over its retained status.
-Their defaults are the deployed names, `pi/jobs` and `pi/worker/status`, so the
-Python bridge and its callers are unaffected when the variables are unset.
+`TOPIC_NS` names the wire namespace and defaults to `coder`; it derives the job
+topic, result prefix, invalid-result topic and heartbeat topic. The four
+per-topic variables `JOB_TOPIC`, `RESULT_PREFIX`, `INVALID_RESULT_TOPIC` and
+`HEARTBEAT_TOPIC` override those derived values individually. That lets a second
+bridge run beside the deployed one without stealing its jobs or fighting over
+its retained status. With the default namespace the names are `coder/jobs`,
+`coder/results/`, `coder/results/invalid` and `coder/worker/status`.
 
 Exit codes: `0` clean shutdown, `1` configuration or connect/subscribe error,
 `2` usage error, `3` refused because a fresh heartbeat still holds the topic.
@@ -228,20 +233,23 @@ Read once at startup. Missing host/port is a readable error and exit 1.
 | `MAX_JOB_COST_USD` | `10.0` | per-job cap |
 | `STATE_DIR` | `/state` in the image | ledger, task files, engine stderr |
 | `ALLOWED_TOOLS` | `read,bash` | not in the card's list; the card's "default allowlist" is configurable here |
-| `JOB_TOPIC` | `pi/jobs` | where the bridge subscribes and `req` publishes |
-| `HEARTBEAT_TOPIC` | `pi/worker/status` | retained idle/busy status and the incumbent probe |
+| `TOPIC_NS` | `coder` | namespace that derives all four topic names |
+| `JOB_TOPIC` | `{TOPIC_NS}/jobs` | where the bridge subscribes and `req` publishes |
+| `RESULT_PREFIX` | `{TOPIC_NS}/results/` | prefix for `<RESULT_PREFIX><job_id>` receipts |
+| `INVALID_RESULT_TOPIC` | `{TOPIC_NS}/results/invalid` | receipts whose payload gave no usable job id |
+| `HEARTBEAT_TOPIC` | `{TOPIC_NS}/worker/status` | retained idle/busy status and the incumbent probe |
 
 ## Behaviour
 
 1. Connect over MQTT v5 with clean start and session expiry 0; subscribe
-   `pi/jobs` at QoS 1. The event loop is polled forever. Because clean start
+   `JOB_TOPIC` at QoS 1. The event loop is polled forever. Because clean start
    discards the session, a CONNACK after the first re-sends the SUBSCRIBE.
 2. Validate. The first failure wins, in the order: `bad_json`, `bad_version`,
    `bad_job_id`, `bad_project`, `bad_task`, `bad_timeout`, `bad_cost`,
    `bad_tools`, `unauthorized`.
 3. A refusal publishes `state: "error"` with the reason and the TypeScript
-   `refusalMessage`, to `pi/results/<job_id>` or `pi/results/invalid` when the
-   payload gave no usable id.
+   `refusalMessage`, to `<RESULT_PREFIX><job_id>` or `INVALID_RESULT_TOPIC` when
+   the payload gave no usable id.
 4. A valid job is inserted as `state = "running"` (with the `claimed` receipt)
    **before** anything is spawned. `INSERT OR IGNORE` on the `job_id` primary key
    is the dedupe.
@@ -251,7 +259,7 @@ Read once at startup. Missing host/port is a readable error and exit 1.
    An inline task is written to `STATE_DIR/tasks/<job_id>.md`; an `@rel` task is
    passed through as the resolved path, as `_task_file` does.
 6. Wait under `timeout_s`; on the deadline kill the child and reap it. The
-   terminal receipt is published retained on `pi/results/<job_id>` with
+   terminal receipt is published retained on `<RESULT_PREFIX><job_id>` with
    `state` (`ok` / `error`), `exit`, `reason` (`null`, `pi_exit`,
    `timeout_killed`, `spawn_failed`, `bridge_error`), after the terminal row is
    written and synced.
@@ -280,7 +288,7 @@ spawning again.
 ## Daemon loop, acknowledgement order and the stub client
 
 `external-coder bridge` builds a client, hands it to `Bridge`, and runs
-`Bridge::serve`: poll `Client::next_message`, handle each inbound `pi/jobs`
+`Bridge::serve`: poll `Client::next_message`, handle each inbound `JOB_TOPIC`
 message, and keep polling after a timeout. `None` is a timeout, not a shutdown;
 a reconnecting broker may deliver work later. A claimed job is spawned on its own
 task so the event loop keeps polling while the engine runs.
@@ -377,7 +385,8 @@ A local mosquitto 2.0.20, built from source and listening on plain TCP at
 `127.0.0.1:18883` with anonymous access, stood in for the production broker. The
 release binary ran against it; the Python `caller` in `/opt/work/pi-runner` was
 the client, and `PI_RUN` pointed at a stand-in binary. The broker log (`-v`, MQTT
-5 enabled) showed:
+5 enabled) showed below. The topic spellings in that recorded capture predate
+the configurable namespace and are not current defaults.
 
 ```
 New client connected from 127.0.0.1:59950 as pi-bridge-255827 (p5, c1, k30).
@@ -472,7 +481,7 @@ exercise the rest of the bridge; the next section is explicit about that.
 
 `docker/compose.example.yml` is a runnable example: every value that must be supplied is `${VAR:?message}`, so a missing one stops the start with a readable error. It mounts the state dir, the work root, and pi's credentials and extensions read-only, runs as uid 1000 with `no-new-privileges`, and caps memory at 2 GiB.
 
-For a probe container that must not touch the live lane, override `JOB_TOPIC` and `HEARTBEAT_TOPIC` — the bridge publishes and subscribes on whatever they name, so a second container on `pi-smoke/jobs` is invisible to the deployed one.
+For a probe container that must not touch the live lane, set `TOPIC_NS=probe` (or override any of `JOB_TOPIC`, `RESULT_PREFIX`, `INVALID_RESULT_TOPIC` and `HEARTBEAT_TOPIC`). The bridge publishes and subscribes on whatever those name, so a second container on `probe/jobs` is invisible to the deployed one.
 
 ## Rollback
 

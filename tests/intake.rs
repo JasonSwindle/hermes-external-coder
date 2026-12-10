@@ -154,7 +154,7 @@ fn bad_json_goes_to_invalid_topic() {
     let action = decide_bytes(&cfg, &ledger, b"{not json");
     let (_, _, receipt, row_durable) = refused(&action);
     assert!(!row_durable);
-    assert_eq!(receipt.topic(), "pi/results/invalid");
+    assert_eq!(receipt.topic(&cfg), "coder/results/invalid");
 }
 
 // -- bad_version ------------------------------------------------------------
@@ -476,7 +476,7 @@ fn redelivery_during_a_live_run_is_claimed_not_spawned() {
         Intake::Claimed { .. }
     ));
     let (topic, receipt) = replay_doc(&decide(&cfg, &ledger, &doc));
-    assert_eq!(topic, format!("pi/results/{UUID4}"));
+    assert_eq!(topic, format!("coder/results/{UUID4}"));
     assert_eq!(receipt["state"], "claimed");
     assert_eq!(receipt["job_id"], UUID4);
     assert_eq!(receipt["attempt"], 1);
@@ -509,7 +509,7 @@ fn redelivery_after_finish_replays_the_stored_bytes() {
         .unwrap();
 
     let (topic, receipt) = replay_doc(&decide(&cfg, &ledger, &doc));
-    assert_eq!(topic, format!("pi/results/{UUID4}"));
+    assert_eq!(topic, format!("coder/results/{UUID4}"));
     assert_eq!(receipt["state"], "ok");
     let row = ledger.get(UUID4).unwrap().unwrap();
     assert_eq!(row.receipt.as_deref(), Some(stored));
@@ -601,7 +601,7 @@ fn rejection_job_ids_are_bounded_and_topic_safe() {
         assert!(!echoed.contains('+'));
         assert!(!echoed.contains('#'));
         assert_eq!(receipt.job_id, echoed);
-        assert_eq!(receipt.topic(), result_topic(&echoed));
+        assert_eq!(receipt.topic(&cfg), result_topic(&echoed, &cfg));
         assert!(ledger.get(&echoed).unwrap().is_some());
     }
 }
@@ -634,10 +634,10 @@ fn empty_or_sanitised_ids_still_route_the_refusal() {
         assert_eq!(reason, "bad_version");
         if job_id.is_empty() {
             assert!(!row_durable);
-            assert_eq!(receipt.topic(), "pi/results/invalid");
+            assert_eq!(receipt.topic(&cfg), "coder/results/invalid");
         } else {
             assert!(row_durable);
-            assert_eq!(receipt.topic(), result_topic(job_id));
+            assert_eq!(receipt.topic(&cfg), result_topic(job_id, &cfg));
         }
     }
 }

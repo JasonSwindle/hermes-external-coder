@@ -1,6 +1,6 @@
 #![cfg(unix)]
 //! End-to-end tests for the daemon consume loop. No broker and no real engine:
-//! the `StubClient` supplies inbound `pi/jobs` messages, a temporary shell stub
+//! the `StubClient` supplies inbound job-topic messages, a temporary shell stub
 //! stands in for `PI_RUN`, and the ledger is an isolated in-memory database.
 //!
 //! Every test drives `Bridge::serve`; nothing reaches into `handle_message`
@@ -24,10 +24,10 @@ use pi_mqtt_bridge::ledger::{now_seconds, JobRow, Ledger};
 use pi_mqtt_bridge::logging::{Level, Logger};
 use pi_mqtt_bridge::stub::StubClient;
 use pi_mqtt_bridge::supervisor;
-use pi_mqtt_bridge::HEARTBEAT_TOPIC;
 use serde_json::{json, Value};
 
 const WAIT: Duration = Duration::from_secs(10);
+const DEFAULT_HEARTBEAT_TOPIC: &str = "coder/worker/status";
 
 struct TempRoot(PathBuf);
 
@@ -292,7 +292,7 @@ async fn rejection_writes_its_row_before_ack_and_never_executes() {
     assert_eq!(stub.publish_count(), 1, "one refusal publish");
     let events = publishes(&stub);
     assert_eq!(events.len(), 1);
-    let result_topic = format!("pi/results/{job_id}");
+    let result_topic = format!("coder/results/{job_id}");
     assert_eq!(events[0]["topic"].as_str(), Some(result_topic.as_str()));
     assert_eq!(events[0]["retain"].as_bool(), Some(true));
     let receipt = publish_payload(&events[0]);
@@ -441,7 +441,7 @@ async fn receipt_is_retained_on_the_result_topic() {
 
     let events = publishes(&stub);
     assert!(!events.is_empty(), "at least the claimed and terminal receipts");
-    let result_topic = format!("pi/results/{job_id}");
+    let result_topic = format!("coder/results/{job_id}");
     for event in &events {
         assert_eq!(event["kind"], "publish");
         assert_eq!(event["topic"], result_topic.as_str());
@@ -555,7 +555,10 @@ async fn bridge_binary_stub_smoke_ends_with_one_terminal_receipt() {
         .env("STATE_DIR", root.join("state"))
         .env("PI_RUN", &pi_run)
         .env("ALLOWED_TOOLS", "read,bash")
+        .env_remove("TOPIC_NS")
         .env_remove("JOB_TOPIC")
+        .env_remove("RESULT_PREFIX")
+        .env_remove("INVALID_RESULT_TOPIC")
         .env_remove("HEARTBEAT_TOPIC")
         .env_remove("LOG_LEVEL")
         .env_remove("LOG_FORMAT")
@@ -585,7 +588,7 @@ async fn bridge_binary_stub_smoke_ends_with_one_terminal_receipt() {
         .map(|line| serde_json::from_str(line).expect("event is JSON"))
         .collect();
 
-    let result_topic = format!("pi/results/{job_id}");
+    let result_topic = format!("coder/results/{job_id}");
     let terminal: Vec<&Value> = events
         .iter()
         .filter(|event| {
@@ -646,7 +649,10 @@ async fn claimed_and_receipt_go_through_the_logger() {
         .env("STATE_DIR", root.join("state"))
         .env("PI_RUN", &pi_run)
         .env("ALLOWED_TOOLS", "read,bash")
+        .env_remove("TOPIC_NS")
         .env_remove("JOB_TOPIC")
+        .env_remove("RESULT_PREFIX")
+        .env_remove("INVALID_RESULT_TOPIC")
         .env_remove("HEARTBEAT_TOPIC")
         .env_remove("LOG_LEVEL")
         .env_remove("LOG_FORMAT")
@@ -708,7 +714,7 @@ async fn claimed_and_receipt_go_through_the_logger() {
         .filter(|line| !line.trim().is_empty())
         .map(|line| serde_json::from_str(line).expect("event is JSON"))
         .collect();
-    let result_topic = format!("pi/results/{job_id}");
+    let result_topic = format!("coder/results/{job_id}");
     assert!(
         events.iter().any(|event| {
             event["kind"] == "publish"
@@ -784,7 +790,8 @@ fn heartbeat_publishes(stub: &StubClient) -> Vec<Value> {
     stub.events()
         .into_iter()
         .filter(|event| {
-            event["kind"] == "publish" && event["topic"].as_str() == Some(HEARTBEAT_TOPIC)
+            event["kind"] == "publish"
+                && event["topic"].as_str() == Some(DEFAULT_HEARTBEAT_TOPIC)
         })
         .collect()
 }
@@ -1887,7 +1894,7 @@ async fn heartbeat_publishes_retained_idle_then_busy_with_the_job_id() {
     let pi_run = root.script("pi-run.sh", "exit 0");
     let cfg = config(&root, &pi_run);
     let heartbeat_topic = cfg.heartbeat_topic.clone();
-    assert_eq!(heartbeat_topic, HEARTBEAT_TOPIC);
+    assert_eq!(heartbeat_topic, DEFAULT_HEARTBEAT_TOPIC);
     let ledger = Arc::new(Mutex::new(Ledger::open_in_memory().expect("ledger")));
     let stub = StubClient::empty();
     let bridge = bridge(cfg, ledger, &stub);
@@ -1985,7 +1992,7 @@ async fn check_incumbent_rejects_a_stale_or_non_retained_heartbeat() {
     let stub = StubClient::empty();
     let other_topic = bridge(cfg, ledger, &stub);
     stub.push_message_on(
-        "pi/other/worker/status",
+        "probe/other/worker/status",
         json!({"ts": now_seconds()}).to_string(),
         true,
     );
@@ -2018,7 +2025,7 @@ async fn serve_acks_and_ignores_a_heartbeat_message() {
 
     assert!(
         !publishes(&stub).iter().any(|event| {
-            event["topic"].as_str() == Some("pi/results/invalid")
+            event["topic"].as_str() == Some("coder/results/invalid")
         }),
         "a heartbeat must never become a bad_json refusal: {:?}",
         stub.events()
@@ -2033,7 +2040,7 @@ async fn shutdown_clears_the_configured_heartbeat_topic() {
     root.make_dir("state");
     let pi_run = root.script("pi-run.sh", "exit 0");
     let mut cfg = config(&root, &pi_run);
-    cfg.heartbeat_topic = "pi/canary/worker/status".to_string();
+    cfg.heartbeat_topic = "probe/canary/worker/status".to_string();
     let ledger = Arc::new(Mutex::new(Ledger::open_in_memory().expect("ledger")));
     let stub = StubClient::empty();
     let bridge = bridge(cfg, ledger, &stub);
@@ -2042,7 +2049,7 @@ async fn shutdown_clears_the_configured_heartbeat_topic() {
     bridge.shutdown(libc::SIGTERM, false).await;
     let cleared = publishes(&stub)
         .into_iter()
-        .filter(|event| event["topic"].as_str() == Some("pi/canary/worker/status"))
+        .filter(|event| event["topic"].as_str() == Some("probe/canary/worker/status"))
         .last()
         .expect("a heartbeat clear publish");
     assert_eq!(cleared["payload"].as_str(), Some(""));

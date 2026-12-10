@@ -22,10 +22,15 @@ services:
       MQTT_PORT: ${MQTT_PORT:-1883}
       MQTT_USERNAME: ${MQTT_USERNAME:?set MQTT_USERNAME}
       MQTT_PASSWORD: ${MQTT_PASSWORD:?set MQTT_PASSWORD}
-      # Topics. Leave the defaults for the live lane; override for a probe
-      # container so it cannot steal jobs from the deployed bridge.
-      JOB_TOPIC: ${JOB_TOPIC:-pi/jobs}
-      HEARTBEAT_TOPIC: ${HEARTBEAT_TOPIC:-pi/worker/status}
+      # Topics. The namespace derives all four names; an empty per-topic value
+      # is ignored, so an override is active only when the operator sets it.
+      # Change TOPIC_NS for a probe container so it cannot steal jobs from the
+      # deployed bridge.
+      TOPIC_NS: ${TOPIC_NS:-coder}
+      JOB_TOPIC: ${JOB_TOPIC:-}
+      RESULT_PREFIX: ${RESULT_PREFIX:-}
+      INVALID_RESULT_TOPIC: ${INVALID_RESULT_TOPIC:-}
+      HEARTBEAT_TOPIC: ${HEARTBEAT_TOPIC:-}
       # The engine and the tools a job may ask for.
       PI_BIN: /opt/external-coder/pi/pi
       PI_RUN: /opt/external-coder/bin/external-coder

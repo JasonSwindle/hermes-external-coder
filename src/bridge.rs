@@ -144,7 +144,7 @@ impl Bridge {
 
     // -- intake ------------------------------------------------------------
 
-    /// Handle one inbound `pi/jobs` message. `self` is an `Arc` because a job that
+    /// Handle one inbound job-topic message. `self` is an `Arc` because a job that
     /// needs to run is handed to a task; the event loop must keep polling.
     pub async fn handle_message(self: Arc<Self>, message: Message) {
         let decision = {
@@ -181,7 +181,7 @@ impl Bridge {
                     Some(job_id_or_dash(&job_id)),
                     &[],
                 );
-                let outbound = Outbound::from_receipt(&receipt);
+                let outbound = Outbound::from_receipt(&receipt, self.cfg.as_ref());
                 self.publish(&outbound).await;
             }
             Intake::Replay { outbound } => {
@@ -192,7 +192,7 @@ impl Bridge {
                 attempt,
                 receipt,
             } => {
-                let outbound = Outbound::from_receipt(&receipt);
+                let outbound = Outbound::from_receipt(&receipt, self.cfg.as_ref());
                 self.publish(&outbound).await;
                 self.log.info_action(
                     "claimed",
@@ -792,7 +792,7 @@ impl Bridge {
         reason: Option<&str>,
         now: f64,
     ) {
-        let outbound = Outbound::from_receipt(&receipt);
+        let outbound = Outbound::from_receipt(&receipt, self.cfg.as_ref());
         let options = FinishOptions {
             reason: reason.map(str::to_string),
             receipt: outbound.payload.clone(),
@@ -852,7 +852,7 @@ impl Bridge {
             let cap = row_cap(&row);
             if row.attempts >= self.cfg.max_attempts {
                 let receipt = abandoned_receipt(&row);
-                let outbound = Outbound::from_receipt(&receipt);
+                let outbound = Outbound::from_receipt(&receipt, self.cfg.as_ref());
                 let cost = row.cost_usd.unwrap_or(0.0).max(0.0);
                 let tokens_in = row.tokens_in.unwrap_or(0);
                 let tokens_out = row.tokens_out.unwrap_or(0);

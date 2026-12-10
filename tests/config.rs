@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use pi_mqtt_bridge::config::{
-    bridge_usage, parse_bridge_argv, validate_config, Config, ConfigError, DEFAULT_STATE_DIR,
+    bridge_usage, bridge_usage_for, parse_bridge_argv, validate_config,
+    validate_topic_namespace, Config, ConfigError, Topics, DEFAULT_STATE_DIR,
 };
 
 fn vars(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -301,15 +302,141 @@ fn bridge_usage_names_every_flag() {
 }
 
 #[test]
-fn topic_names_come_from_the_environment() {
-    let mut pairs = required_broker().to_vec();
-    pairs.push(("JOB_TOPIC", "pi/canary/jobs"));
-    pairs.push(("HEARTBEAT_TOPIC", "pi/canary/worker/status"));
-    let cfg = config_from(&pairs).expect("topic overrides");
-    assert_eq!(cfg.job_topic, "pi/canary/jobs");
-    assert_eq!(cfg.heartbeat_topic, "pi/canary/worker/status");
-
+fn topic_defaults_derive_from_the_namespace() {
     let cfg = config_from(&required_broker()).expect("defaults");
-    assert_eq!(cfg.job_topic, "pi/jobs");
-    assert_eq!(cfg.heartbeat_topic, "pi/worker/status");
+    assert_eq!(cfg.job_topic, "coder/jobs");
+    assert_eq!(cfg.result_prefix, "coder/results/");
+    assert_eq!(cfg.invalid_result_topic, "coder/results/invalid");
+    assert_eq!(cfg.heartbeat_topic, "coder/worker/status");
+
+    let topics = Topics::default();
+    assert_eq!(topics.job_topic, "coder/jobs");
+    assert_eq!(topics.result_prefix, "coder/results/");
+    assert_eq!(topics.invalid_result_topic, "coder/results/invalid");
+    assert_eq!(topics.heartbeat_topic, "coder/worker/status");
+}
+
+#[test]
+fn topic_namespace_moves_all_four_topics() {
+    let mut pairs = required_broker().to_vec();
+    pairs.push(("TOPIC_NS", "probe"));
+    let cfg = config_from(&pairs).expect("probe namespace");
+    assert_eq!(cfg.job_topic, "probe/jobs");
+    assert_eq!(cfg.result_prefix, "probe/results/");
+    assert_eq!(cfg.invalid_result_topic, "probe/results/invalid");
+    assert_eq!(cfg.heartbeat_topic, "probe/worker/status");
+}
+
+#[test]
+fn each_topic_override_beats_the_namespace() {
+    let mut pairs = required_broker().to_vec();
+    pairs.extend([
+        ("TOPIC_NS", "probe"),
+        ("JOB_TOPIC", "custom/arrivals"),
+        ("RESULT_PREFIX", "custom/receipts/"),
+        ("INVALID_RESULT_TOPIC", "custom/receipts/bad"),
+        ("HEARTBEAT_TOPIC", "custom/liveness"),
+    ]);
+    let cfg = config_from(&pairs).expect("topic overrides");
+    assert_eq!(cfg.job_topic, "custom/arrivals");
+    assert_eq!(cfg.result_prefix, "custom/receipts/");
+    assert_eq!(cfg.invalid_result_topic, "custom/receipts/bad");
+    assert_eq!(cfg.heartbeat_topic, "custom/liveness");
+}
+
+#[test]
+fn prefixed_topic_names_are_read_too() {
+    let cfg = config_from(&[
+        ("MQTT_HOST", "broker"),
+        ("MQTT_PORT", "1883"),
+        ("PI_RUNNER_TOPIC_NS", "probe"),
+        ("PI_RUNNER_JOB_TOPIC", "custom/arrivals"),
+        ("PI_RUNNER_RESULT_PREFIX", "custom/receipts/"),
+        ("PI_RUNNER_INVALID_RESULT_TOPIC", "custom/receipts/bad"),
+        ("PI_RUNNER_HEARTBEAT_TOPIC", "custom/liveness"),
+    ])
+    .expect("prefixed topics");
+    assert_eq!(cfg.job_topic, "custom/arrivals");
+    assert_eq!(cfg.result_prefix, "custom/receipts/");
+    assert_eq!(cfg.invalid_result_topic, "custom/receipts/bad");
+    assert_eq!(cfg.heartbeat_topic, "custom/liveness");
+}
+
+#[test]
+fn empty_topic_overrides_are_ignored() {
+    let cfg = config_from(&[
+        ("MQTT_HOST", "broker"),
+        ("MQTT_PORT", "1883"),
+        ("TOPIC_NS", "probe"),
+        ("JOB_TOPIC", ""),
+        ("RESULT_PREFIX", ""),
+        ("INVALID_RESULT_TOPIC", ""),
+        ("HEARTBEAT_TOPIC", ""),
+    ])
+    .expect("empty overrides fall back to the namespace");
+    assert_eq!(cfg.job_topic, "probe/jobs");
+    assert_eq!(cfg.result_prefix, "probe/results/");
+    assert_eq!(cfg.invalid_result_topic, "probe/results/invalid");
+    assert_eq!(cfg.heartbeat_topic, "probe/worker/status");
+}
+
+#[test]
+fn invalid_topic_namespace_is_refused() {
+    for namespace in ["", "   ", "probe/jobs", "probe+jobs", "probe#jobs"] {
+        let error = config_from(&[
+            ("MQTT_HOST", "broker"),
+            ("MQTT_PORT", "1883"),
+            ("TOPIC_NS", namespace),
+        ])
+        .expect_err("namespace must be refused");
+        assert!(
+            error.0.contains("TOPIC_NS"),
+            "error must name TOPIC_NS: {error:?}"
+        );
+    }
+    assert!(validate_topic_namespace("probe").is_ok());
+}
+
+#[test]
+fn help_shows_the_derived_topics_and_no_engine_prefix() {
+    let topics = Topics::from_namespace("probe");
+    let usage = bridge_usage_for(&topics);
+    for topic in [
+        "probe/jobs",
+        "probe/results/",
+        "probe/results/invalid",
+        "probe/worker/status",
+    ] {
+        assert!(usage.contains(topic), "bridge usage lacks {topic}: {usage}");
+    }
+    assert!(!usage.contains("pi/"), "bridge usage kept an engine prefix: {usage}");
+    assert!(!usage.contains("pi-run"), "bridge usage kept engine wording: {usage}");
+}
+
+#[test]
+fn help_works_without_broker_configuration_and_uses_topic_overrides() {
+    for subcommand in ["bridge", "req"] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_external-coder"))
+            .args([subcommand, "--help"])
+            .env_clear()
+            .env("TOPIC_NS", "probe")
+            .env("JOB_TOPIC", "custom/arrivals")
+            .env("RESULT_PREFIX", "custom/receipts/")
+            .env("INVALID_RESULT_TOPIC", "custom/receipts/bad")
+            .env("HEARTBEAT_TOPIC", "custom/liveness")
+            .output()
+            .expect("run help");
+        assert_eq!(output.status.code(), Some(0), "subcommand {subcommand}");
+        let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+        assert!(stdout.contains("custom/arrivals"), "{subcommand}: {stdout}");
+        assert!(stdout.contains("custom/receipts/"), "{subcommand}: {stdout}");
+        assert!(stdout.contains("custom/receipts/bad"), "{subcommand}: {stdout}");
+        assert!(stdout.contains("custom/liveness"), "{subcommand}: {stdout}");
+        assert!(!stdout.contains("pi/"), "{subcommand}: {stdout}");
+        let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
+        assert!(
+            !stderr.contains("MQTT_HOST is required"),
+            "{subcommand} help required broker config: {stderr}"
+        );
+    }
 }

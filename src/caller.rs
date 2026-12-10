@@ -18,10 +18,9 @@ use serde_json::{Map, Number, Value};
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::config::Config;
-use crate::receipt::result_topic;
+use crate::config::{Config, Topics};
+use crate::receipt::result_topic_for;
 use crate::validate::{validate_job, Job};
-use crate::JOB_TOPIC;
 
 /// The reference's default grace after the job timeout.
 pub const DEFAULT_GRACE_S: f64 = 60.0;
@@ -267,8 +266,30 @@ impl fmt::Display for UsageError {
 
 impl std::error::Error for UsageError {}
 
-pub fn usage() -> &'static str {
-    "usage: mqtt-req [-h] [--project PROJECT] [--task TASK] [--tools TOOLS]\n                 [--timeout TIMEOUT] [--max-cost MAX_COST] [--job-file JOB]\n                 [--token TOKEN] [--quiet-claimed] [--host HOST] [--port PORT]\n                 [JOB.json]\n\nSubmit a job to pi/jobs and wait for its receipt on pi/results/<job_id>."
+pub fn usage() -> String {
+    let topics = Topics::from_env().unwrap_or_default();
+    usage_for(&topics)
+}
+
+/// As [`usage`], with already-resolved topics so help does not need a broker.
+pub fn usage_for(topics: &Topics) -> String {
+    format!(
+        concat!(
+            "usage: mqtt-req [-h] [--project PROJECT] [--task TASK] [--tools TOOLS]\n",
+            "                 [--timeout TIMEOUT] [--max-cost MAX_COST] [--job-file JOB]\n",
+            "                 [--token TOKEN] [--quiet-claimed] [--host HOST] [--port PORT]\n",
+            "                 [JOB.json]\n",
+            "\n",
+            "Submit a job to {} and wait for its receipt on {}<job_id>.\n",
+            "Topics: job={}; result={}<job_id>; invalid={}; heartbeat={}"
+        ),
+        topics.job_topic,
+        topics.result_prefix,
+        topics.job_topic,
+        topics.result_prefix,
+        topics.invalid_result_topic,
+        topics.heartbeat_topic
+    )
 }
 
 fn int_value(raw: &str, name: &str) -> Result<i64, UsageError> {
@@ -571,15 +592,32 @@ pub async fn request<T: Transport, W: Write + ?Sized>(
     job_id: &str,
     options: RequestOptions<'_, W>,
 ) -> Result<i32, TransportError> {
-    request_on(transport, job, job_id, JOB_TOPIC, options).await
+    let topics = Topics::default();
+    request_with_topics(transport, job, job_id, &topics, options).await
 }
 
-/// As [`request`], publishing to the configured job topic instead of `pi/jobs`.
+/// As [`request`], using the topics resolved into the client configuration.
 pub async fn request_on<T: Transport, W: Write + ?Sized>(
     transport: &mut T,
     job: &Value,
     job_id: &str,
-    job_topic: &str,
+    cfg: &Config,
+    options: RequestOptions<'_, W>,
+) -> Result<i32, TransportError> {
+    let topics = Topics {
+        job_topic: cfg.job_topic.clone(),
+        result_prefix: cfg.result_prefix.clone(),
+        invalid_result_topic: cfg.invalid_result_topic.clone(),
+        heartbeat_topic: cfg.heartbeat_topic.clone(),
+    };
+    request_with_topics(transport, job, job_id, &topics, options).await
+}
+
+async fn request_with_topics<T: Transport, W: Write + ?Sized>(
+    transport: &mut T,
+    job: &Value,
+    job_id: &str,
+    topics: &Topics,
     options: RequestOptions<'_, W>,
 ) -> Result<i32, TransportError> {
     let RequestOptions {
@@ -590,7 +628,12 @@ pub async fn request_on<T: Transport, W: Write + ?Sized>(
         out,
     } = options;
 
-    let topic = result_topic(job_id);
+    let topic = result_topic_for(
+        job_id,
+        &topics.result_prefix,
+        &topics.invalid_result_topic,
+    );
+    let job_topic = topics.job_topic.as_str();
     let body = job_bytes(job);
     let limit = timeout_s.unwrap_or_else(|| {
         job.get("timeout_s")
@@ -779,7 +822,7 @@ where
         &mut transport,
         &job,
         &validated.job_id,
-        &cfg.job_topic,
+        &cfg,
         RequestOptions {
             timeout_s: Some(validated.timeout_s as f64),
             grace_s: None,

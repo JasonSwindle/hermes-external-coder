@@ -5,8 +5,8 @@
 
 use serde::Serialize;
 
+use crate::config::Config;
 use crate::validate::Reason;
-use crate::{INVALID_RESULT_TOPIC, RESULT_PREFIX};
 
 /// One receipt. Field order matches `makeReceipt`, and `serde` keeps it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -149,9 +149,10 @@ impl Receipt {
         serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string())
     }
 
-    /// `pi/results/<job_id>`, or `pi/results/invalid` when the id is empty.
-    pub fn topic(&self) -> String {
-        result_topic(&self.job_id)
+    /// The configured result prefix plus `<job_id>`, or the configured invalid
+    /// result topic when the id is empty.
+    pub fn topic(&self, cfg: &Config) -> String {
+        result_topic(&self.job_id, cfg)
     }
 }
 
@@ -163,11 +164,16 @@ pub fn round_cost(cost_usd: f64) -> f64 {
     (cost_usd.max(0.0) * 1e8).round() / 1e8
 }
 
-pub fn result_topic(job_id: &str) -> String {
+pub fn result_topic(job_id: &str, cfg: &Config) -> String {
+    result_topic_for(job_id, &cfg.result_prefix, &cfg.invalid_result_topic)
+}
+
+/// Build a result topic from an already-resolved prefix and invalid topic.
+pub fn result_topic_for(job_id: &str, prefix: &str, invalid_topic: &str) -> String {
     if job_id.is_empty() {
-        INVALID_RESULT_TOPIC.to_string()
+        invalid_topic.to_string()
     } else {
-        format!("{RESULT_PREFIX}{job_id}")
+        format!("{prefix}{job_id}")
     }
 }
 

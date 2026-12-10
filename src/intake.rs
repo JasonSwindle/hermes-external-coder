@@ -20,16 +20,16 @@ pub struct Outbound {
 }
 
 impl Outbound {
-    pub fn from_receipt(receipt: &Receipt) -> Self {
+    pub fn from_receipt(receipt: &Receipt, cfg: &Config) -> Self {
         Self {
-            topic: receipt.topic(),
+            topic: receipt.topic(cfg),
             payload: receipt.to_json(),
             retain: true,
         }
     }
 }
 
-/// What the caller must do with one inbound `pi/jobs` message.
+/// What the caller must do with one inbound job-topic message.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Intake {
     /// A retained job: log and drop (the caller still acks).
@@ -158,7 +158,7 @@ fn replay(row: &JobRow, cfg: &Config, ledger: &Ledger) -> Intake {
         "running" => {
             let receipt = Receipt::already_running(&row.job_id, row.attempts);
             Intake::Replay {
-                outbound: Outbound::from_receipt(&receipt),
+                outbound: Outbound::from_receipt(&receipt, cfg),
             }
         }
         state if TERMINAL.contains(&state) => {
@@ -172,7 +172,7 @@ fn replay(row: &JobRow, cfg: &Config, ledger: &Ledger) -> Intake {
             match stored {
                 Some(stored) => Intake::Replay {
                     outbound: Outbound {
-                        topic: result_topic(&row.job_id),
+                        topic: result_topic(&row.job_id, cfg),
                         // Replaying the stored bytes, trimmed, keeps the duplicate
                         // identical to the original terminal receipt.
                         payload: stored.trim().to_string(),

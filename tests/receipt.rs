@@ -1,7 +1,10 @@
 //! Receipt shape, key order, reason messages and topics.
 
+use std::path::PathBuf;
+
 use serde_json::Value;
 
+use pi_mqtt_bridge::config::Config;
 use pi_mqtt_bridge::receipt::{
     reason_message, refusal_message, result_topic, round_cost, round_seconds, Receipt,
 };
@@ -114,10 +117,11 @@ fn terminal_receipt_carries_stop_reason_last_when_present() {
 
 #[test]
 fn refusal_receipt_for_bad_json_has_an_empty_job_id() {
+    let cfg = Config::for_tests(PathBuf::from("/tmp/unused"));
     let receipt = Receipt::refusal("", Reason::BadJson);
     let value = as_value(&receipt);
     assert_eq!(value["job_id"], "");
-    assert_eq!(receipt.topic(), "pi/results/invalid");
+    assert_eq!(receipt.topic(&cfg), "coder/results/invalid");
 }
 
 #[test]
@@ -187,11 +191,30 @@ fn budget_and_attempt_refusals_use_the_exact_messages() {
 
 #[test]
 fn topics_follow_the_result_prefix() {
-    assert_eq!(result_topic(UUID4), format!("pi/results/{UUID4}"));
-    assert_eq!(result_topic(""), "pi/results/invalid");
+    let cfg = Config::for_tests(PathBuf::from("/tmp/unused"));
+    assert_eq!(result_topic(UUID4, &cfg), format!("coder/results/{UUID4}"));
+    assert_eq!(result_topic("", &cfg), "coder/results/invalid");
     assert_eq!(
-        Receipt::refusal("not-a-uuid", Reason::BadJobId).topic(),
-        "pi/results/not-a-uuid"
+        Receipt::refusal("not-a-uuid", Reason::BadJobId).topic(&cfg),
+        "coder/results/not-a-uuid"
+    );
+}
+
+#[test]
+fn topics_use_the_configured_prefix_and_invalid_topic() {
+    let mut cfg = Config::for_tests(PathBuf::from("/tmp/unused"));
+    cfg.result_prefix = "probe/receipts/".to_string();
+    cfg.invalid_result_topic = "probe/receipts/unusable".to_string();
+
+    assert_eq!(result_topic(UUID4, &cfg), format!("probe/receipts/{UUID4}"));
+    assert_eq!(result_topic("", &cfg), "probe/receipts/unusable");
+    assert_eq!(
+        Receipt::refusal("not-a-uuid", Reason::BadJobId).topic(&cfg),
+        "probe/receipts/not-a-uuid"
+    );
+    assert_eq!(
+        Receipt::refusal("", Reason::BadJson).topic(&cfg),
+        "probe/receipts/unusable"
     );
 }
 

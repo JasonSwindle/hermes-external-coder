@@ -12,6 +12,10 @@ use std::path::{Path, PathBuf};
 /// The default state directory shared with the TypeScript implementation.
 pub const DEFAULT_STATE_DIR: &str = "/opt/data/state/pi-runner";
 
+/// The default MQTT topic namespace. Every topic derives from this unless the
+/// operator overrides it directly.
+pub const DEFAULT_TOPIC_NS: &str = "coder";
+
 /// Where the client looks for broker credentials when the process environment
 /// does not name a host.
 pub const DEFAULT_ENV_FILE: &str = "/opt/data/.env";
@@ -27,6 +31,78 @@ impl fmt::Display for ConfigError {
 }
 
 impl std::error::Error for ConfigError {}
+
+/// The four MQTT names used by the bridge and the caller.
+///
+/// `TOPIC_NS` supplies all four defaults; each per-topic override wins over its
+/// namespace-derived value. The namespace is deliberately engine-neutral so a
+/// wire deployment does not have to migrate when the engine changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Topics {
+    pub job_topic: String,
+    pub result_prefix: String,
+    pub invalid_result_topic: String,
+    pub heartbeat_topic: String,
+}
+
+impl Default for Topics {
+    fn default() -> Self {
+        Self::from_namespace(DEFAULT_TOPIC_NS)
+    }
+}
+
+impl Topics {
+    /// Derive the four names from one namespace.
+    pub fn from_namespace(namespace: &str) -> Self {
+        Self {
+            job_topic: format!("{namespace}/jobs"),
+            result_prefix: format!("{namespace}/results/"),
+            invalid_result_topic: format!("{namespace}/results/invalid"),
+            heartbeat_topic: format!("{namespace}/worker/status"),
+        }
+    }
+
+    /// Resolve topics from the process environment without requiring broker
+    /// configuration, so help can print them before a host is known.
+    pub fn from_env() -> Result<Self, ConfigError> {
+        Self::from_lookup(&|name| std::env::var(name).ok())
+    }
+
+    /// Resolve topics from a caller-provided environment lookup.
+    pub fn from_lookup<F>(lookup: &F) -> Result<Self, ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let env = |name: &str| env_from(lookup, name);
+        // An explicitly empty namespace is an error, not a request for the
+        // default; only an absent namespace gets the default.
+        let namespace = lookup("TOPIC_NS")
+            .or_else(|| lookup("PI_RUNNER_TOPIC_NS"))
+            .unwrap_or_else(|| DEFAULT_TOPIC_NS.to_string());
+        validate_topic_namespace(&namespace)?;
+        let defaults = Self::from_namespace(&namespace);
+        Ok(Self {
+            job_topic: env("JOB_TOPIC").unwrap_or(defaults.job_topic),
+            result_prefix: env("RESULT_PREFIX").unwrap_or(defaults.result_prefix),
+            invalid_result_topic: env("INVALID_RESULT_TOPIC")
+                .unwrap_or(defaults.invalid_result_topic),
+            heartbeat_topic: env("HEARTBEAT_TOPIC").unwrap_or(defaults.heartbeat_topic),
+        })
+    }
+}
+
+/// Refuse a namespace that cannot be used as one MQTT topic level.
+pub fn validate_topic_namespace(namespace: &str) -> Result<(), ConfigError> {
+    if namespace.trim().is_empty() {
+        return Err(ConfigError("TOPIC_NS must not be empty or whitespace".into()));
+    }
+    if namespace.contains('/') || namespace.contains('+') || namespace.contains('#') {
+        return Err(ConfigError(format!(
+            "TOPIC_NS={namespace} must not contain '/', '+' or '#'"
+        )));
+    }
+    Ok(())
+}
 
 /// Everything the bridge needs to know before it touches the broker.
 #[derive(Debug, Clone, PartialEq)]
@@ -63,9 +139,16 @@ pub struct Config {
     pub env_extra: BTreeMap<String, String>,
     pub sweep: bool,
 
-    /// Where jobs arrive (env `JOB_TOPIC`; the deployed lane keeps `pi/jobs`).
+    /// Where jobs arrive (env `JOB_TOPIC`, default `{TOPIC_NS}/jobs`).
     pub job_topic: String,
-    /// Where heartbeats go (env `HEARTBEAT_TOPIC`).
+    /// Receipt topics start here (env `RESULT_PREFIX`, default
+    /// `{TOPIC_NS}/results/`).
+    pub result_prefix: String,
+    /// Receipts without a usable job id go here (env `INVALID_RESULT_TOPIC`,
+    /// default `{TOPIC_NS}/results/invalid`).
+    pub invalid_result_topic: String,
+    /// Where heartbeats go (env `HEARTBEAT_TOPIC`, default
+    /// `{TOPIC_NS}/worker/status`).
     pub heartbeat_topic: String,
 }
 
@@ -225,6 +308,7 @@ impl Config {
         };
 
         let pi_run = env("PI_RUN").unwrap_or_else(default_pi_run);
+        let topics = Topics::from_lookup(&lookup)?;
 
         let cfg = Self {
             mqtt_host,
@@ -255,9 +339,10 @@ impl Config {
             pi_model: env("PI_MODEL").unwrap_or_default(),
             env_extra: BTreeMap::new(),
             sweep: env_flag(&env, "SWEEP", true),
-            job_topic: env("JOB_TOPIC").unwrap_or_else(|| crate::JOB_TOPIC.to_string()),
-            heartbeat_topic: env("HEARTBEAT_TOPIC")
-                .unwrap_or_else(|| crate::HEARTBEAT_TOPIC.to_string()),
+            job_topic: topics.job_topic,
+            result_prefix: topics.result_prefix,
+            invalid_result_topic: topics.invalid_result_topic,
+            heartbeat_topic: topics.heartbeat_topic,
         };
         validate_config(&cfg)?;
         Ok(cfg)
@@ -265,6 +350,7 @@ impl Config {
 
     /// A deterministic config for unit and integration tests.
     pub fn for_tests(work_root: PathBuf) -> Self {
+        let topics = Topics::default();
         Self {
             mqtt_host: "localhost".to_string(),
             mqtt_port: 1883,
@@ -290,8 +376,10 @@ impl Config {
             pi_model: String::new(),
             env_extra: BTreeMap::new(),
             sweep: true,
-            job_topic: crate::JOB_TOPIC.to_string(),
-            heartbeat_topic: crate::HEARTBEAT_TOPIC.to_string(),
+            job_topic: topics.job_topic,
+            result_prefix: topics.result_prefix,
+            invalid_result_topic: topics.invalid_result_topic,
+            heartbeat_topic: topics.heartbeat_topic,
         }
     }
 }
@@ -517,13 +605,31 @@ pub struct ParsedBridge {
 }
 
 /// `usage()` from bridge.ts, including the leading command spelling.
-pub fn bridge_usage() -> &'static str {
-    concat!(
-        "usage: bridge.ts [-h] [--force] [--work-root WORK_ROOT] [--state-dir STATE_DIR]\n",
-        "                 [--host HOST] [--port PORT] [--no-sweep] [--log-level LOG_LEVEL]\n",
-        "                 [--log-format LOG_FORMAT]\n",
-        "\n",
-        "Subscribe to pi/jobs, run pi-run, publish receipts."
+///
+/// The topic lines are resolved from the environment without requiring broker
+/// configuration, so `bridge --help` works on a machine with no credentials.
+pub fn bridge_usage() -> String {
+    let topics = Topics::from_env().unwrap_or_default();
+    bridge_usage_for(&topics)
+}
+
+/// As [`bridge_usage`], with already-resolved topics (used by deterministic
+/// tests and by callers that have already parsed the environment).
+pub fn bridge_usage_for(topics: &Topics) -> String {
+    format!(
+        concat!(
+            "usage: bridge.ts [-h] [--force] [--work-root WORK_ROOT] [--state-dir STATE_DIR]\n",
+            "                 [--host HOST] [--port PORT] [--no-sweep] [--log-level LOG_LEVEL]\n",
+            "                 [--log-format LOG_FORMAT]\n",
+            "\n",
+            "Subscribe to {}, run the engine, publish receipts.\n",
+            "Topics: job={}; result={}<job_id>; invalid={}; heartbeat={}"
+        ),
+        topics.job_topic,
+        topics.job_topic,
+        topics.result_prefix,
+        topics.invalid_result_topic,
+        topics.heartbeat_topic
     )
 }
 
