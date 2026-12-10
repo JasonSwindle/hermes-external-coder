@@ -1,0 +1,54 @@
+# Runnable example for the external-coder lane.
+#
+#   docker compose -f docker/compose.example.yml up -d
+#
+# Everything that must be supplied is written as ${VAR:?message} so a missing
+# value stops the start with a readable error instead of booting a bridge that
+# cannot connect. Build context is the repository root:
+#
+#   docker build -f docker/Dockerfile.rust -t hermes-external-coder:0.1.0 .
+
+services:
+  external-coder:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.rust
+    image: hermes-external-coder:0.1.0
+    container_name: external-coder
+    restart: unless-stopped
+    user: "1000:1000"
+    environment:
+      MQTT_HOST: ${MQTT_HOST:?set MQTT_HOST to the broker host}
+      MQTT_PORT: ${MQTT_PORT:-1883}
+      MQTT_USERNAME: ${MQTT_USERNAME:?set MQTT_USERNAME}
+      MQTT_PASSWORD: ${MQTT_PASSWORD:?set MQTT_PASSWORD}
+      # Topics. Leave the defaults for the live lane; override for a probe
+      # container so it cannot steal jobs from the deployed bridge.
+      JOB_TOPIC: ${JOB_TOPIC:-pi/jobs}
+      HEARTBEAT_TOPIC: ${HEARTBEAT_TOPIC:-pi/worker/status}
+      # The engine and the tools a job may ask for.
+      PI_BIN: /opt/external-coder/pi/pi
+      PI_RUN: /opt/external-coder/bin/external-coder
+      ALLOWED_TOOLS: ${ALLOWED_TOOLS:-read,bash,edit,write,subagent}
+      MAX_JOB_COST_USD: ${MAX_JOB_COST_USD:-10.0}
+      LOG_FORMAT: json
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      WORK_ROOT: /work
+      STATE_DIR: /state
+    volumes:
+      # The ledger, task files and engine stderr. This is the only writable
+      # path the bridge needs; keep it on the host so a recreate does not lose
+      # the job history.
+      - ${STATE_HOST_DIR:?set STATE_HOST_DIR}:/state
+      # Projects. A job's --project must resolve under WORK_ROOT.
+      - ${WORK_HOST_DIR:?set WORK_HOST_DIR}:/work
+      # pi's own credentials. Read-only: the bridge never writes them.
+      - ${PI_AUTH_FILE:?set PI_AUTH_FILE}:/home/pi/.pi/agent/auth.json:ro
+      # pi extensions, installed on the host as uid 1000. Read-only.
+      - ${PI_NPM_DIR:?set PI_NPM_DIR}:/home/pi/.pi/agent/npm:ro
+      - ${PI_SETTINGS_FILE:?set PI_SETTINGS_FILE}:/home/pi/.pi/agent/settings.json:ro
+    security_opt:
+      - no-new-privileges:true
+    # The engine is a language model doing work; 2 GiB is a ceiling, not a
+    # target. Idle RSS measured at 15 MB.
+    mem_limit: 2g

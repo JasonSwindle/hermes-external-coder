@@ -1,10 +1,8 @@
-# pi-mqtt-bridge (Rust spike)
+# external-coder
 
-A time-boxed proof that a Rust bridge can take over the TypeScript bridge's job
-intake: subscribe to `pi/jobs` over MQTT v5, validate, write a ledger row, spawn
-the engine under a deadline, publish a receipt. The first Rust port card adds the
-`mqtt-req` client; the second adds the `run` engine driver that replaces
-`vendor/pi_run.py`; the image is documented under [Image](#image).
+The box's coding lane, as one self-contained binary. It subscribes to `pi/jobs` over MQTT v5, validates, writes a ledger row, spawns the pi engine under a deadline and publishes a receipt; the same file is the `req` client callers use to submit work, and the `run` engine driver that replaces `vendor/pi_run.py`. No Python, no Node, no runtime libc.
+
+Status: deployed. The container `external-coder` has run `hermes-external-coder:0.1.0` since 2026-12-10, serving cards. What stays behind as the revert is named under [Rollback](#rollback).
 
 ## Layout
 
@@ -58,9 +56,7 @@ runtime and needs the image's glibc, not Node. The whole `pi/` tree is copied to
 `ldd` closure are copied; the same applies to `/bin/bash`. `ripgrep` backs pi's
 search and bash tooling.
 
-The Rust binary is built for `x86_64-unknown-linux-musl`, which is statically
-linked. A gnu build would need GLIBC_2.39, newer than the deployed image.
-`rusqlite` is `bundled`, so the musl C toolchain is installed in the build stage.
+The Rust binary is built for `x86_64-unknown-linux-musl`, which is statically linked. That is a product choice — one file, no runtime libc, nothing to match against the base and nothing to patch — not a toolchain limitation: the build stage and the runtime base are both Debian 12 / glibc 2.36, so a gnu build would work, and the constraint it would bring back is that builder and runtime must stay on the same Debian release. `rusqlite` is `bundled`, so the musl C toolchain is installed in the build stage.
 
 | measured | value |
 |---|---|
@@ -224,13 +220,13 @@ Read once at startup. Missing host/port is a readable error and exit 1.
 | `MQTT_PORT` | required | 1..65535 |
 | `MQTT_USERNAME` | unset | if set, credentials are sent (empty password allowed) |
 | `MQTT_PASSWORD` | unset | |
-| `PI_RUN` | `/opt/pi-runner/pi_run.py` | argv[0] of the engine |
-| `PI_BIN` | inherited | passed to the engine when set |
+| `PI_RUN` | `/opt/external-coder/bin/external-coder` in the image | argv[0] of the engine |
+| `PI_BIN` | inherited | passed to the engine when set (`/opt/external-coder/pi/pi` in the image) |
 | `PI_MODEL` | inherited | passed to the engine when set |
 | `WORK_ROOT` | `/work` | canonicalised; projects must resolve under it |
 | `BRIDGE_TOKEN` | unset | if non-empty, jobs must carry the same `token` |
 | `MAX_JOB_COST_USD` | `10.0` | per-job cap |
-| `STATE_DIR` | `/opt/data/state/pi-runner` | ledger, task files, engine stderr |
+| `STATE_DIR` | `/state` in the image | ledger, task files, engine stderr |
 | `ALLOWED_TOOLS` | `read,bash` | not in the card's list; the card's "default allowlist" is configurable here |
 | `JOB_TOPIC` | `pi/jobs` | where the bridge subscribes and `req` publishes |
 | `HEARTBEAT_TOPIC` | `pi/worker/status` | retained idle/busy status and the incumbent probe |
@@ -458,12 +454,7 @@ exercise the rest of the bridge; the next section is explicit about that.
   `rumqttc::v5::mqttbytes::v5::ConnectProperties` is used instead.
 - `QoS` is `rumqttc::v5::mqttbytes::QoS`, not the distinct root
   `rumqttc::QoS` (that one is the v4 type).
-- The deadline kill signals the direct child only. Signalling the whole process
-  group needs `libc`/`nix`, which the card did not allow; `sweep` is out of
-  scope, so orphaned descendants are a known gap. The smoke's deadline case
-  returned `exit 137` and left no `yes` behind, but `timeout_killed` renders
-  "process group signalled", copied from the TS `reasonMessage`; that wording is
-  ahead of the behaviour because only the direct child is killed.
+- The deadline kill signals the job's process group, and `supervisor.rs` sweeps live jobs' descendants while shielding every other live job's tree. Earlier revisions of this file described the direct-child-only kill as a known gap; that was true of the first port and is not true of this tree.
 - `serde_json` rejects numeric literals that overflow to infinity (e.g. `1e400`)
   as a parse error, so that becomes `bad_json`; JavaScript's `JSON.parse` yields
   `Infinity`, which the TS validator calls `bad_cost`. Extremely unlikely in
@@ -476,3 +467,23 @@ exercise the rest of the bridge; the next section is explicit about that.
   retained job would replay forever.
 - `ALLOWED_TOOLS` and the `STATE_DIR` default are choices made here: the card
   named neither a default state directory nor an allowlist variable.
+
+## Running it
+
+`docker/compose.example.yml` is a runnable example: every value that must be supplied is `${VAR:?message}`, so a missing one stops the start with a readable error. It mounts the state dir, the work root, and pi's credentials and extensions read-only, runs as uid 1000 with `no-new-privileges`, and caps memory at 2 GiB.
+
+For a probe container that must not touch the live lane, override `JOB_TOPIC` and `HEARTBEAT_TOPIC` — the bridge publishes and subscribes on whatever they name, so a second container on `pi-smoke/jobs` is invisible to the deployed one.
+
+## Rollback
+
+What is left on the box to revert to, and what each piece is for:
+
+| artefact | what it is | how it is used |
+|---|---|---|
+| `pi-runner:prev` (580 MB) | the Python bridge image that served cards until 2026-12-10 | point the compose service back at it and recreate; the mounts are unchanged, so the ledger at `/state/ledger.db` carries over |
+| `/opt/data/profiles/pi-runner/` | the old lane profile, SOUL, skills and `pi-shim-gate` | assign a card to `pi-runner` to put one unit of work back on the old lane without moving the service |
+| `/opt/data/work/pi-runner` | the TypeScript and Python implementation, branch `ts-port` | read-only reference; nothing builds it any more |
+
+The rollback is not a history rewrite: service name, container name and mounts are the same in both directions, so reverting is an image change plus a recreate, and going forward again is the same change back.
+
+Not kept: `vendor/pi_run.py`, which the `run` subcommand replaces. `spec/pi_run.py` is a different file and stays — it is the reference the Rust driver is checked against, and deleting it would delete the oracle.
