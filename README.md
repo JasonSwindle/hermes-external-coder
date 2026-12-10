@@ -200,7 +200,7 @@ renderer separately. This is the only intentional behavioural difference.
 
 | Crate | Why |
 |---|---|
-| `rumqttc =0.24.0` | MQTT v5 client and externally-polled event loop. `default-features = false` drops rustls because this spike is plain TCP. |
+| `rumqttc =0.25.1` | MQTT v5 client and externally-polled event loop. `default-features = false` drops rustls because this spike is plain TCP. `set_outgoing_inflight_upper_limit(64)` bounds `outgoing_pub`, which otherwise defaults to 65,536 slots of `Option<Publish>` (14,336 kB resident). |
 | `rusqlite =0.32.1` (`bundled`) | The ledger. `bundled` means the host needs no system libsqlite3. |
 | `tokio =1.41.1` | Runtime for the rumqttc event loop, the per-job task and the child process deadline. |
 | `serde =1.0.215` | `Serialize` for the receipt struct, which also pins key order. |

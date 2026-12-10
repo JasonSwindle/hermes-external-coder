@@ -11,7 +11,7 @@ name = "external-coder"
 path = "src/main.rs"
 
 [dependencies]
-rumqttc = { version = "=0.24.0", default-features = false }
+rumqttc = { version = "=0.25.1", default-features = false }
 rusqlite = { version = "=0.32.1", features = ["bundled"] }
 tokio = { version = "=1.41.1", features = ["rt-multi-thread", "macros", "process", "time", "sync"] }
 serde = { version = "=1.0.215", features = ["derive"] }

@@ -9,7 +9,6 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rumqttc::v5::mqttbytes::v5::ConnectProperties;
 use rumqttc::v5::MqttOptions;
 use serde_json::json;
 
@@ -110,12 +109,11 @@ pub async fn run(argv: &[String]) -> i32 {
     options.set_keep_alive(Duration::from_secs(30));
     options.set_clean_start(true);
     options.set_manual_acks(true);
-    // Session expiry has no convenience setter in rumqttc 0.24; set it by hand.
-    let properties = ConnectProperties {
-        session_expiry_interval: Some(0),
-        ..Default::default()
-    };
-    options.set_connect_properties(properties);
+    // Unset, rumqttc sizes `outgoing_pub` at u16::MAX slots: 65,536 x 224 B of
+    // `Option<Publish>` = 14,336 kB resident before a single message arrives.
+    // The client's request channel is already 64, so this matches it.
+    options.set_outgoing_inflight_upper_limit(64);
+    options.set_session_expiry_interval(Some(0));
     if let Some(username) = &cfg.mqtt_username {
         options.set_credentials(
             username.clone(),

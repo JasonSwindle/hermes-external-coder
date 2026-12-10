@@ -11,7 +11,7 @@ use std::future::Future;
 use std::io::{self, Write};
 use std::time::Duration;
 
-use rumqttc::v5::mqttbytes::v5::{ConnectProperties, Publish, SubscribeReasonCode};
+use rumqttc::v5::mqttbytes::v5::{Publish, SubscribeReasonCode};
 use rumqttc::v5::mqttbytes::QoS;
 use rumqttc::v5::{AsyncClient, Event, EventLoop, Incoming, MqttOptions};
 use serde_json::{Map, Number, Value};
@@ -117,11 +117,9 @@ impl MqttTransport {
         options.set_keep_alive(Duration::from_secs(30));
         options.set_clean_start(true);
         options.set_manual_acks(true);
-        // Session expiry has no convenience setter in rumqttc 0.24; set it by hand.
-        options.set_connect_properties(ConnectProperties {
-            session_expiry_interval: Some(0),
-            ..Default::default()
-        });
+        // Unset, rumqttc sizes `outgoing_pub` at u16::MAX slots (14,336 kB).
+        options.set_outgoing_inflight_upper_limit(64);
+        options.set_session_expiry_interval(Some(0));
         if let Some(username) = &cfg.mqtt_username {
             options.set_credentials(
                 username.clone(),
