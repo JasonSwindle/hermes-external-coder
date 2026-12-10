@@ -265,7 +265,6 @@ fn is_executable(path: &Path) -> bool {
     unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
 }
 
-
 fn python_os_error(error: &io::Error, path: &Path) -> String {
     match error.raw_os_error() {
         Some(code) => {
@@ -410,7 +409,6 @@ impl Tools {
             self.0.push((name.to_string(), 1));
         }
     }
-
 }
 
 impl Serialize for Tools {
@@ -527,10 +525,7 @@ impl State {
                     let path = args
                         .get("path")
                         .filter(|value| truthy(Some(*value)))
-                        .or_else(|| {
-                            args.get("file_path")
-                                .filter(|value| truthy(Some(*value)))
-                        });
+                        .or_else(|| args.get("file_path").filter(|value| truthy(Some(*value))));
                     if let Some(Value::String(path)) = path {
                         if !path.is_empty() && !self.edited.contains(path) {
                             self.edited.push(path.clone());
@@ -582,9 +577,8 @@ impl State {
                         if let Some(cost) = usage.get("cost") {
                             match cost {
                                 Value::Object(cost) => {
-                                    let total = cost.get("total").or_else(|| {
-                                        cost.get("totalFromProvider")
-                                    });
+                                    let total =
+                                        cost.get("total").or_else(|| cost.get("totalFromProvider"));
                                     if let Some(total) = total {
                                         if let Some(total) = numeric(total) {
                                             self.cost += total;
@@ -673,7 +667,10 @@ impl State {
 
 fn verdict(state: &State) -> i32 {
     if state.aborted
-        || matches!(state.stop_reason.as_deref(), Some("error") | Some("aborted"))
+        || matches!(
+            state.stop_reason.as_deref(),
+            Some("error") | Some("aborted")
+        )
     {
         return 9;
     }
@@ -781,8 +778,7 @@ fn write_json_atomic<T: Serialize>(path: &Path, doc: &T) -> io::Result<()> {
     let temporary = directory.join(name);
 
     let mut file = File::create(&temporary)?;
-    serde_json::to_writer(&mut file, doc)
-        .map_err(io::Error::other)?;
+    serde_json::to_writer(&mut file, doc).map_err(io::Error::other)?;
     file.write_all(b"\n")?;
     file.flush()?;
     file.sync_all()?;
@@ -880,10 +876,9 @@ fn shell_quote(word: &str) -> String {
         }
         return format!("$'{escaped}'");
     }
-    if word
-        .chars()
-        .all(|character| character.is_alphanumeric() || safe_punct(character) || (character as u32) >= 0x80)
-    {
+    if word.chars().all(|character| {
+        character.is_alphanumeric() || safe_punct(character) || (character as u32) >= 0x80
+    }) {
         return word.to_string();
     }
     let mut quoted = String::new();
@@ -926,10 +921,7 @@ impl StreamReader {
         started: String,
         start_epoch: f64,
     ) -> io::Result<Self> {
-        let out = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&jsonl)?;
+        let out = OpenOptions::new().create(true).append(true).open(&jsonl)?;
         Ok(Self {
             state: State::new(),
             status,
@@ -1189,13 +1181,7 @@ fn poll_readable(fd: libc::c_int, timeout_ms: libc::c_int) -> PollResult {
 
 fn read_fd(fd: libc::c_int) -> io::Result<Vec<u8>> {
     let mut buffer = [0_u8; 65_536];
-    let result = unsafe {
-        libc::read(
-            fd,
-            buffer.as_mut_ptr() as *mut libc::c_void,
-            buffer.len(),
-        )
-    };
+    let result = unsafe { libc::read(fd, buffer.as_mut_ptr() as *mut libc::c_void, buffer.len()) };
     if result < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -1218,10 +1204,7 @@ fn drain(
                     if reader_rc.is_empty() || reader_rc == "0" {
                         if let Err(error) = reader.feed(&chunk) {
                             *reader_rc = "1".to_string();
-                            diag_note(
-                                diag,
-                                &format!("{prog}: reader write failed: {error}\n"),
-                            );
+                            diag_note(diag, &format!("{prog}: reader write failed: {error}\n"));
                         }
                     }
                 }
@@ -1457,11 +1440,7 @@ fn cmd_status(project: &str) -> i32 {
         show(doc.get("turns"))
     );
     println!("tools: {tools_text}");
-    println!(
-        "last tool: {} ({})",
-        show(doc.get("last_tool")),
-        tool_state
-    );
+    println!("last tool: {} ({})", show(doc.get("last_tool")), tool_state);
     println!(
         "tokens: in={} out={} cacheRead={} total={}",
         token("input"),
@@ -1559,8 +1538,7 @@ struct RunRecord {
 
 fn write_run_record(path: &Path, record: &RunRecord) -> io::Result<()> {
     let mut file = File::create(path)?;
-    serde_json::to_writer_pretty(&mut file, record)
-        .map_err(io::Error::other)?;
+    serde_json::to_writer_pretty(&mut file, record).map_err(io::Error::other)?;
     file.write_all(b"\n")?;
     file.flush()
 }
@@ -1624,10 +1602,7 @@ fn gate_chain(
     if status == 124 {
         return (
             5,
-            format!(
-                "timed out after {timeout_text}s; see {}",
-                diag.display()
-            ),
+            format!("timed out after {timeout_text}s; see {}", diag.display()),
         );
     }
     if verdict_code == 9 {
@@ -1876,7 +1851,10 @@ fn run_locked(cfg: &RunConfig) -> RunResult<i32> {
                 pgid = pid;
             }
             let stdout = spawned.stdout.take();
-            let fd = stdout.as_ref().map(|stdout| stdout.as_raw_fd()).unwrap_or(-1);
+            let fd = stdout
+                .as_ref()
+                .map(|stdout| stdout.as_raw_fd())
+                .unwrap_or(-1);
 
             if reader.start().is_err() {
                 reader_rc = "1".to_string();
@@ -1925,10 +1903,7 @@ fn run_locked(cfg: &RunConfig) -> RunResult<i32> {
                             reader_rc = "1".to_string();
                             diag_note(
                                 &cfg.diag,
-                                &format!(
-                                    "{}: reader status write failed: {}\n",
-                                    cfg.prog, error
-                                ),
+                                &format!("{}: reader status write failed: {}\n", cfg.prog, error),
                             );
                         }
                     }
@@ -2159,7 +2134,9 @@ fn cmd_run(project: &str, task_src: &str, dry: bool, prog: &str) -> RunResult<i3
     let key_ref = env_default("PI_KEY_OP_REF", DEFAULT_KEY_REF);
     let timeout_text = env_default("PI_TIMEOUT", DEFAULT_TIMEOUT);
     let tools_env = std::env::var("PI_TOOLS").unwrap_or_default();
-    let require_edits = std::env::var("PI_REQUIRE_EDITS").map(|value| value == "1").unwrap_or(false);
+    let require_edits = std::env::var("PI_REQUIRE_EDITS")
+        .map(|value| value == "1")
+        .unwrap_or(false);
 
     let raw = read_task(task_src)?;
     let task = strip_trailing_newlines(&String::from_utf8_lossy(&raw)).to_string();
@@ -2185,9 +2162,7 @@ fn cmd_run(project: &str, task_src: &str, dry: bool, prog: &str) -> RunResult<i3
     } else {
         return Err(Die::new(
             2,
-            format!(
-                "PI_SESSION_MODE must be resume, persist, or ephemeral (got: {session_mode})"
-            ),
+            format!("PI_SESSION_MODE must be resume, persist, or ephemeral (got: {session_mode})"),
         ));
     }
 
@@ -2372,7 +2347,10 @@ fn dispatch_run(argv: &[String], prog: &str) -> RunResult<i32> {
     let project = &argv[0];
     let task_src = &argv[1];
     // bash read only $3 and ignored anything after it; preserved as-is.
-    let dry = argv.get(2).map(|value| value == "--dry-run").unwrap_or(false);
+    let dry = argv
+        .get(2)
+        .map(|value| value == "--dry-run")
+        .unwrap_or(false);
     cmd_run(project, task_src, dry, prog)
 }
 

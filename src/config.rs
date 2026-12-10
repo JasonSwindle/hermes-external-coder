@@ -1,10 +1,19 @@
-//! Environment-driven configuration, validated once at startup.
+//! Environment-driven configuration, logging knobs and the `bridge` argv parser.
+//!
+//! The environment names and their validation shape are the TypeScript ones: the
+//! bare name wins over the `PI_RUNNER_` spelling, a non-finite number falls back to
+//! the default instead of being rounded away, and a typo that would fail open stops
+//! the process at startup.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
+/// The default state directory shared with the TypeScript implementation.
+pub const DEFAULT_STATE_DIR: &str = "/opt/data/state/pi-runner";
+
 /// A configuration problem that should stop the process with a readable line.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigError(pub String);
 
 impl fmt::Display for ConfigError {
@@ -16,20 +25,34 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 /// Everything the bridge needs to know before it touches the broker.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Config {
+    // Broker settings used by the client (`req`) and the bridge connector.
     pub mqtt_host: String,
     pub mqtt_port: u16,
     pub mqtt_username: Option<String>,
     pub mqtt_password: Option<String>,
-    pub pi_run: String,
-    pub pi_bin: Option<String>,
-    pub pi_model: Option<String>,
+
+    // The TypeScript `Config` knob set.
     pub work_root: PathBuf,
-    pub bridge_token: Option<String>,
-    pub max_job_cost_usd: f64,
     pub state_dir: PathBuf,
     pub allowed_tools: Vec<String>,
+    pub max_job_cost_usd: f64,
+    pub daily_budget_usd: f64,
+    pub max_attempts: i64,
+    pub require_token: bool,
+    pub token: String,
+    pub poll_s: f64,
+    pub kill_margin_s: f64,
+    pub reconcile_s: f64,
+    pub heartbeat_s: f64,
+    pub heartbeat_stale_s: f64,
+    pub stale_lock_s: f64,
+    pub pi_run: String,
+    pub pi_bin: String,
+    pub pi_model: String,
+    pub env_extra: BTreeMap<String, String>,
+    pub sweep: bool,
 }
 
 impl Config {
@@ -46,9 +69,28 @@ impl Config {
         host_override: Option<String>,
         port_override: Option<u16>,
     ) -> Result<Self, ConfigError> {
+        Self::from_lookup(host_override, port_override, |name| {
+            std::env::var(name).ok()
+        })
+    }
+
+    /// Build a config from a caller-provided environment lookup.
+    ///
+    /// This exists so tests do not have to mutate process-global state; production
+    /// always goes through [`Config::from_env_with`].
+    pub fn from_lookup<F>(
+        host_override: Option<String>,
+        port_override: Option<u16>,
+        lookup: F,
+    ) -> Result<Self, ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let env = |name: &str| env_from(&lookup, name);
+
         let mqtt_host = host_override
             .filter(|host| !host.trim().is_empty())
-            .or_else(|| env_nonempty("MQTT_HOST"))
+            .or_else(|| env("MQTT_HOST").filter(|host| !host.trim().is_empty()))
             .ok_or_else(|| ConfigError("MQTT_HOST is required (broker host)".into()))?;
 
         let mqtt_port = match port_override {
@@ -59,9 +101,10 @@ impl Config {
                 port
             }
             None => {
-                let port_raw = env_nonempty("MQTT_PORT")
+                let port_raw = env("MQTT_PORT")
+                    .filter(|port| !port.trim().is_empty())
                     .ok_or_else(|| ConfigError("MQTT_PORT is required (broker port)".into()))?;
-                let port: u16 = port_raw.parse().map_err(|_| {
+                let port: u16 = port_raw.trim().parse().map_err(|_| {
                     ConfigError(format!("MQTT_PORT={port_raw} is not a valid port"))
                 })?;
                 if port == 0 {
@@ -71,56 +114,52 @@ impl Config {
             }
         };
 
-        let work_root_raw =
-            env_nonempty("WORK_ROOT").unwrap_or_else(|| "/work".to_string());
-        let work_root = std::fs::canonicalize(work_root_raw.as_str()).map_err(|error| {
-            ConfigError(format!("WORK_ROOT={work_root_raw} is not usable: {error}"))
-        })?;
-        if !work_root.is_dir() {
-            return Err(ConfigError(format!(
-                "WORK_ROOT={work_root_raw} is not a directory"
-            )));
-        }
-
-        let max_job_cost_usd = match env_nonempty("MAX_JOB_COST_USD") {
-            None => 10.0,
-            Some(raw) => {
-                let value: f64 = raw.parse().map_err(|_| {
-                    ConfigError(format!("MAX_JOB_COST_USD={raw} is not a number"))
-                })?;
-                if !value.is_finite() || value < 0.0 {
-                    return Err(ConfigError(format!(
-                        "MAX_JOB_COST_USD={raw} must be a finite number >= 0"
-                    )));
-                }
-                value
-            }
+        let tools = env("ALLOWED_TOOLS")
+            .unwrap_or_else(|| "read,bash".to_string())
+            .split(',')
+            .map(str::trim)
+            .filter(|tool| !tool.is_empty())
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let allowed_tools = if tools.is_empty() {
+            vec!["read".to_string(), "bash".to_string()]
+        } else {
+            tools
         };
 
-        let state_dir = PathBuf::from(
-            env_nonempty("STATE_DIR").unwrap_or_else(|| "/opt/data/state/pi-runner".into()),
-        );
+        let pi_run = env("PI_RUN").unwrap_or_else(default_pi_run);
 
-        let allowed_tools = env_nonempty("ALLOWED_TOOLS")
-            .map(|raw| split_tools(&raw))
-            .filter(|tools| !tools.is_empty())
-            .unwrap_or_else(|| vec!["read".to_string(), "bash".to_string()]);
-
-        Ok(Self {
+        let cfg = Self {
             mqtt_host,
             mqtt_port,
-            mqtt_username: env_nonempty("MQTT_USERNAME"),
-            mqtt_password: env_nonempty("MQTT_PASSWORD"),
-            pi_run: env_nonempty("PI_RUN")
-                .unwrap_or_else(|| "/opt/pi-runner/pi_run.py".to_string()),
-            pi_bin: env_nonempty("PI_BIN"),
-            pi_model: env_nonempty("PI_MODEL"),
-            work_root,
-            bridge_token: env_nonempty("BRIDGE_TOKEN"),
-            max_job_cost_usd,
-            state_dir,
+            mqtt_username: env("MQTT_USERNAME"),
+            mqtt_password: env("MQTT_PASSWORD"),
+            work_root: PathBuf::from(
+                env("WORK_ROOT").unwrap_or_else(|| "/opt/data/work".to_string()),
+            ),
+            state_dir: PathBuf::from(
+                env("STATE_DIR").unwrap_or_else(|| DEFAULT_STATE_DIR.to_string()),
+            ),
             allowed_tools,
-        })
+            max_job_cost_usd: env_float(&env, "MAX_JOB_COST_USD", 10.0),
+            daily_budget_usd: env_float(&env, "DAILY_BUDGET_USD", 20.0),
+            max_attempts: env_int(&env, "MAX_ATTEMPTS", 3),
+            require_token: env_flag(&env, "REQUIRE_TOKEN", false),
+            token: env("TOKEN").unwrap_or_default(),
+            poll_s: env_float(&env, "POLL_INTERVAL_S", 2.0),
+            kill_margin_s: env_float(&env, "KILL_MARGIN_S", 30.0),
+            reconcile_s: env_float(&env, "RECONCILE_INTERVAL_S", 30.0),
+            heartbeat_s: env_float(&env, "HEARTBEAT_INTERVAL_S", 15.0),
+            heartbeat_stale_s: env_float(&env, "HEARTBEAT_STALE_S", 45.0),
+            stale_lock_s: env_float(&env, "STALE_LOCK_S", 900.0),
+            pi_run,
+            pi_bin: env("PI_BIN").unwrap_or_default(),
+            pi_model: env("PI_MODEL").unwrap_or_default(),
+            env_extra: BTreeMap::new(),
+            sweep: env_flag(&env, "SWEEP", true),
+        };
+        validate_config(&cfg)?;
+        Ok(cfg)
     }
 
     /// A deterministic config for unit and integration tests.
@@ -130,29 +169,266 @@ impl Config {
             mqtt_port: 1883,
             mqtt_username: None,
             mqtt_password: None,
-            pi_run: "/bin/false".to_string(),
-            pi_bin: None,
-            pi_model: None,
             state_dir: work_root.join(".state"),
             work_root,
-            bridge_token: None,
-            max_job_cost_usd: 10.0,
             allowed_tools: vec!["read".to_string(), "bash".to_string()],
+            max_job_cost_usd: 10.0,
+            daily_budget_usd: 20.0,
+            max_attempts: 3,
+            require_token: false,
+            token: String::new(),
+            poll_s: 2.0,
+            kill_margin_s: 30.0,
+            reconcile_s: 30.0,
+            heartbeat_s: 15.0,
+            heartbeat_stale_s: 45.0,
+            stale_lock_s: 900.0,
+            pi_run: "/bin/false".to_string(),
+            pi_bin: String::new(),
+            pi_model: String::new(),
+            env_extra: BTreeMap::new(),
+            sweep: true,
         }
     }
 }
 
-fn env_nonempty(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
+/// Reject a configuration that would fail open.
+///
+/// `REQUIRE_TOKEN=1` with no `TOKEN` would compare the caller's empty token to the
+/// configured empty one and accept it, which is the opposite of what the operator
+/// asked for.
+pub fn validate_config(cfg: &Config) -> Result<(), ConfigError> {
+    if cfg.require_token && cfg.token.is_empty() {
+        return Err(ConfigError(
+            "REQUIRE_TOKEN is set but TOKEN is empty; refusing to start".to_string(),
+        ));
+    }
+    Ok(())
 }
 
-fn split_tools(raw: &str) -> Vec<String> {
-    raw.split(',')
-        .map(str::trim)
-        .filter(|tool| !tool.is_empty())
-        .map(str::to_string)
-        .collect()
+fn default_pi_run() -> String {
+    // The daemon spawns its own `run` subcommand, not the Python wrapper.
+    std::env::current_exe()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "pi-run".to_string())
+}
+
+/// Honour the bare name from the contract, then the prefixed spelling.
+fn env_from<F>(lookup: &F, name: &str) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    lookup(name)
+        .filter(|value| !value.is_empty())
+        .or_else(|| lookup(&format!("PI_RUNNER_{name}")).filter(|value| !value.is_empty()))
+}
+
+fn parse_number(raw: &str) -> Option<f64> {
+    // Match the useful part of ECMAScript `Number`: blank is zero, ordinary decimal
+    // spelling is accepted, everything else falls back.
+    let text = raw.trim();
+    if text.is_empty() {
+        return Some(0.0);
+    }
+    text.parse::<f64>().ok()
+}
+
+fn env_float<F>(env: &F, name: &str, fallback: f64) -> f64
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match env(name) {
+        None => fallback,
+        Some(raw) => parse_number(&raw)
+            .filter(|value| value.is_finite())
+            .unwrap_or(fallback),
+    }
+}
+
+fn env_int<F>(env: &F, name: &str, fallback: i64) -> i64
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match env(name) {
+        None => fallback,
+        Some(raw) => match parse_number(&raw) {
+            Some(value) if value.is_finite() && value.fract() == 0.0 => value as i64,
+            _ => fallback,
+        },
+    }
+}
+
+fn env_flag<F>(env: &F, name: &str, fallback: bool) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match env(name) {
+        None => fallback,
+        Some(raw) => matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `external-coder bridge` argv
+// ---------------------------------------------------------------------------
+
+/// A usage error. The caller prints the usage block and exits 2.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageError(pub String);
+
+impl fmt::Display for UsageError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UsageError {}
+
+/// The parsed `bridge` options, before they are applied to a [`Config`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BridgeArgs {
+    pub force: bool,
+    pub work_root: Option<String>,
+    pub state_dir: Option<String>,
+    pub host: Option<String>,
+    pub port: Option<i64>,
+    pub no_sweep: bool,
+    pub log_level: Option<String>,
+    pub log_format: Option<String>,
+}
+
+impl BridgeArgs {
+    /// Apply the flags that override environment configuration. Host and port are
+    /// passed separately to the broker connector rather than stored here.
+    pub fn apply(&self, cfg: &mut Config) {
+        if let Some(work_root) = &self.work_root {
+            cfg.work_root = PathBuf::from(work_root);
+        }
+        if let Some(state_dir) = &self.state_dir {
+            cfg.state_dir = PathBuf::from(state_dir);
+        }
+        if self.no_sweep {
+            cfg.sweep = false;
+        }
+    }
+}
+
+/// The result of parsing the `bridge` command line.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedBridge {
+    pub args: BridgeArgs,
+    pub positionals: Vec<String>,
+    pub help: bool,
+}
+
+/// `usage()` from bridge.ts, including the leading command spelling.
+pub fn bridge_usage() -> &'static str {
+    concat!(
+        "usage: bridge.ts [-h] [--force] [--work-root WORK_ROOT] [--state-dir STATE_DIR]\n",
+        "                 [--host HOST] [--port PORT] [--no-sweep] [--log-level LOG_LEVEL]\n",
+        "                 [--log-format LOG_FORMAT]\n",
+        "\n",
+        "Subscribe to pi/jobs, run pi-run, publish receipts."
+    )
+}
+
+fn valid_int(raw: &str) -> bool {
+    let digits = raw
+        .strip_prefix('+')
+        .or_else(|| raw.strip_prefix('-'))
+        .unwrap_or(raw);
+    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Parse the `bridge` subset of argparse: `--opt value`, `--opt=value`, `-h/--help`,
+/// `--` and positionals. Anything else is a usage error with the TS wording.
+pub fn parse_bridge_argv(argv: &[String]) -> Result<ParsedBridge, UsageError> {
+    let mut parsed = ParsedBridge::default();
+    let mut index = 0usize;
+    while index < argv.len() {
+        let arg = &argv[index];
+        if arg == "--" {
+            parsed.positionals.extend(argv[index + 1..].iter().cloned());
+            break;
+        }
+        if arg == "-h" || arg == "--help" {
+            parsed.help = true;
+            index += 1;
+            continue;
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            parsed.positionals.push(arg.clone());
+            index += 1;
+            continue;
+        }
+
+        let (name_part, inline) = match arg.split_once('=') {
+            Some((name, value)) => (name, Some(value.to_string())),
+            None => (arg.as_str(), None),
+        };
+        let name = if let Some(rest) = name_part.strip_prefix("--") {
+            rest
+        } else if let Some(rest) = name_part.strip_prefix('-') {
+            rest
+        } else {
+            name_part
+        };
+        match name {
+            "force" => {
+                if let Some(value) = inline {
+                    return Err(UsageError(format!(
+                        "argument --{name}: ignored explicit argument '{value}'"
+                    )));
+                }
+                parsed.args.force = true;
+            }
+            "no-sweep" => {
+                if let Some(value) = inline {
+                    return Err(UsageError(format!(
+                        "argument --{name}: ignored explicit argument '{value}'"
+                    )));
+                }
+                parsed.args.no_sweep = true;
+            }
+            "work-root" | "state-dir" | "host" | "port" | "log-level" | "log-format" => {
+                let raw = match inline {
+                    Some(value) => value,
+                    None => {
+                        index += 1;
+                        if index >= argv.len() {
+                            return Err(UsageError(format!(
+                                "argument --{name}: expected one argument"
+                            )));
+                        }
+                        argv[index].clone()
+                    }
+                };
+                match name {
+                    "work-root" => parsed.args.work_root = Some(raw),
+                    "state-dir" => parsed.args.state_dir = Some(raw),
+                    "host" => parsed.args.host = Some(raw),
+                    "port" => {
+                        if !valid_int(&raw) {
+                            return Err(UsageError(format!(
+                                "argument --{name}: invalid int value: '{raw}'"
+                            )));
+                        }
+                        let value = raw.parse::<i64>().map_err(|_| {
+                            UsageError(format!("argument --{name}: invalid int value: '{raw}'"))
+                        })?;
+                        parsed.args.port = Some(value);
+                    }
+                    "log-level" => parsed.args.log_level = Some(raw),
+                    "log-format" => parsed.args.log_format = Some(raw),
+                    _ => {}
+                }
+            }
+            _ => return Err(UsageError(format!("unrecognized arguments: {arg}"))),
+        }
+        index += 1;
+    }
+    Ok(parsed)
 }

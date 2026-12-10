@@ -269,11 +269,7 @@ impl Transport for FakeBroker {
     async fn close(&mut self) {}
 }
 
-fn options(
-    out: &mut Vec<u8>,
-    timeout_s: f64,
-    period: Duration,
-) -> RequestOptions<'_, Vec<u8>> {
+fn options(out: &mut Vec<u8>, timeout_s: f64, period: Duration) -> RequestOptions<'_, Vec<u8>> {
     RequestOptions {
         timeout_s: Some(timeout_s),
         grace_s: Some(0.0),
@@ -290,22 +286,13 @@ async fn run_direct(
     period: Duration,
 ) -> (i32, String) {
     let mut out = Vec::new();
-    let code = request(
-        broker,
-        job,
-        UUID4,
-        options(&mut out, timeout_s, period),
-    )
-    .await
-    .expect("request transport");
+    let code = request(broker, job, UUID4, options(&mut out, timeout_s, period))
+        .await
+        .expect("request transport");
     (code, String::from_utf8(out).expect("utf8 output"))
 }
 
-async fn run_high(
-    args: CallerArgs,
-    cfg: Config,
-    broker: FakeBroker,
-) -> (i32, String, String) {
+async fn run_high(args: CallerArgs, cfg: Config, broker: FakeBroker) -> (i32, String, String) {
     let mut out = Vec::new();
     let mut err = Vec::new();
     let mut io = Io {
@@ -396,7 +383,6 @@ fn build_job_keeps_extra_job_file_keys_and_flag_overrides() {
     assert!(text.contains("\"max_cost_usd\":2.5"));
     assert!(text.contains("\"token\":\"s3cret\""));
 }
-
 
 #[tokio::test]
 async fn the_client_subscribes_on_the_canonical_job_id() {
@@ -498,7 +484,10 @@ async fn a_validation_refusal_publishes_nothing_and_exits_four() {
     .await;
 
     assert_eq!(code, 4);
-    assert!(!called.load(Ordering::SeqCst), "connected before validating");
+    assert!(
+        !called.load(Ordering::SeqCst),
+        "connected before validating"
+    );
     assert_eq!(String::from_utf8(err).unwrap(), "mqtt-req: bad_project\n");
     assert!(String::from_utf8(out).unwrap().is_empty());
     assert!(broker.log().is_empty(), "refusal must publish nothing");
@@ -613,11 +602,15 @@ async fn republishes_are_capped_at_six_after_the_initial_publish() {
 
     assert_eq!(code, 3);
     let publishes = broker.job_publishes();
-    assert_eq!(publishes.len(), 7, "one initial publish plus six republishes");
+    assert_eq!(
+        publishes.len(),
+        7,
+        "one initial publish plus six republishes"
+    );
     assert!(
-        publishes.iter().all(|(payload, retain)| {
-            payload == &job_bytes(&job) && !retain
-        }),
+        publishes
+            .iter()
+            .all(|(payload, retain)| { payload == &job_bytes(&job) && !retain }),
         "every republish must carry the same non-retained bytes"
     );
     assert_ne!(publishes.len(), 8, "there must be no eighth publish");

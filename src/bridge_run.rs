@@ -56,8 +56,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             Ok(Event::Incoming(Incoming::ConnAck(_))) => {
                 // Clean start means the broker forgets the filter on reconnect.
                 if connected_once {
-                    if let Err(error) = bridge.client.subscribe(JOB_TOPIC, QoS::AtLeastOnce).await
-                    {
+                    if let Err(error) = bridge.client.subscribe(JOB_TOPIC, QoS::AtLeastOnce).await {
                         eprintln!("mqtt: resubscribe: {error}");
                     }
                 }

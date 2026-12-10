@@ -117,7 +117,12 @@ fn one_log(project: &Path, suffix: &str) -> PathBuf {
         })
         .collect();
     found.sort();
-    assert_eq!(found.len(), 1, "expected one {suffix} in {:?}", logs(project));
+    assert_eq!(
+        found.len(),
+        1,
+        "expected one {suffix} in {:?}",
+        logs(project)
+    );
     found.remove(0)
 }
 
@@ -135,7 +140,6 @@ fn wait_for(path: &Path, millis: u64) -> bool {
     }
     path.exists()
 }
-
 
 fn wait_for_status(project: &Path, millis: u64) -> PathBuf {
     let end = SystemTime::now() + Duration::from_millis(millis);
@@ -309,7 +313,11 @@ fn status_running_then_done_and_has_no_cost_key() {
         .env("PI_MODEL", "test/model")
         .env("PI_SESSION_MODE", "ephemeral")
         .env("PI_TIMEOUT", "0");
-    let child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
     assert!(wait_for(&started, 5_000), "stub did not start");
     let status_path = wait_for_status(&project, 2_000);
     let running = fs::read_to_string(&status_path).unwrap();
@@ -339,7 +347,9 @@ fn status_running_then_done_and_has_no_cost_key() {
     ];
     let mut from = 0;
     for key in keys {
-        let found = raw[from..].find(key).unwrap_or_else(|| panic!("missing {key} in {raw}"));
+        let found = raw[from..]
+            .find(key)
+            .unwrap_or_else(|| panic!("missing {key} in {raw}"));
         from += found + key.len();
     }
     assert!(!raw.contains("\"cost\""));
@@ -401,11 +411,17 @@ fn run_record_folds_usage_cost_edits_and_text() {
     assert_eq!(record["tools"]["edit"], 2);
     assert_eq!(record["tools"]["write"], 1);
     assert!(record["tools"].get("bash").is_none());
-    assert_eq!(record["edited_paths"], serde_json::json!(["a.txt", "b.txt"]));
+    assert_eq!(
+        record["edited_paths"],
+        serde_json::json!(["a.txt", "b.txt"])
+    );
     assert_eq!(record["changed_paths"], serde_json::json!([]));
     assert_eq!(record["change_evidence"], "tool-edits");
     assert_eq!(record["vcs"], "none");
-    assert_eq!(fs::read_to_string(one_log(&project, ".out")).unwrap(), "hello\nworld\n");
+    assert_eq!(
+        fs::read_to_string(one_log(&project, ".out")).unwrap(),
+        "hello\nworld\n"
+    );
 
     let status = read_json(&one_log(&project, ".status.json"));
     assert_eq!(status["last_text"], "hello\nworld");
@@ -431,7 +447,11 @@ fn exit_two_for_bad_project_bad_task_and_empty_task() {
         .env("PI_BIN", &stub);
     let output = run(bad_project);
     assert_eq!(output.status.code(), Some(2));
-    assert!(stderr(&output).contains("no such project dir:"), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("no such project dir:"),
+        "{}",
+        stderr(&output)
+    );
 
     let mut bad_task = command();
     bad_task
@@ -441,7 +461,11 @@ fn exit_two_for_bad_project_bad_task_and_empty_task() {
         .env("PI_BIN", &stub);
     let output = run(bad_task);
     assert_eq!(output.status.code(), Some(2));
-    assert!(stderr(&output).contains("no such task file:"), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("no such task file:"),
+        "{}",
+        stderr(&output)
+    );
 
     let empty = root.write("empty.md", " \n\n");
     let mut empty_task = command();
@@ -452,7 +476,11 @@ fn exit_two_for_bad_project_bad_task_and_empty_task() {
         .env("PI_BIN", &stub);
     let output = run(empty_task);
     assert_eq!(output.status.code(), Some(2));
-    assert!(stderr(&output).contains("empty task"), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("empty task"),
+        "{}",
+        stderr(&output)
+    );
 }
 
 #[test]
@@ -465,10 +493,7 @@ fn exit_four_when_lock_is_held() {
     let stub = succeeding_stub(&root);
 
     let mut cmd = command();
-    cmd.arg("run")
-        .arg(&project)
-        .arg(&task)
-        .env("PI_BIN", &stub);
+    cmd.arg("run").arg(&project).arg(&task).env("PI_BIN", &stub);
     let output = run(cmd);
     assert_eq!(output.status.code(), Some(4));
     assert!(stderr(&output).contains("another run holds"));
@@ -492,7 +517,11 @@ fn exit_five_on_timeout_and_lock_is_released() {
         .env("PI_TIMEOUT", "1");
     let output = run(cmd);
     assert_eq!(output.status.code(), Some(5), "{}", stderr(&output));
-    assert!(stderr(&output).contains("timed out after 1s"), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("timed out after 1s"),
+        "{}",
+        stderr(&output)
+    );
     let status = read_json(&one_log(&project, ".status.json"));
     assert_eq!(status["phase"], "failed");
     assert_eq!(status["exit"], 5);
@@ -518,7 +547,11 @@ fn exit_six_on_nonzero_stub_exit() {
         .env("PI_TIMEOUT", "0");
     let output = run(cmd);
     assert_eq!(output.status.code(), Some(6), "{}", stderr(&output));
-    assert!(stderr(&output).contains("pi exited 3"), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("pi exited 3"),
+        "{}",
+        stderr(&output)
+    );
     let record = read_json(&one_log(&project, ".run.json"));
     assert_eq!(record["exit"], 3);
     let status = read_json(&one_log(&project, ".status.json"));
@@ -618,7 +651,11 @@ fn exit_nine_for_aborted_and_for_stop_reason_error() {
         .env("PI_TIMEOUT", "0");
     let output = run(cmd);
     assert_eq!(output.status.code(), Some(9), "{}", stderr(&output));
-    assert!(stderr(&output).contains("settled aborted=true"), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("settled aborted=true"),
+        "{}",
+        stderr(&output)
+    );
 
     let errored = concat!(
         "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",",
@@ -730,8 +767,14 @@ fn dry_run_writes_nothing_and_quotes_the_command() {
     assert!(text.contains("tools=read,bash\n"), "{text}");
     assert!(text.contains("vcs=none\n"), "{text}");
     assert!(text.contains("cmd:"), "{text}");
-    assert!(text.contains(" --tools read\\,bash --no-session\n"), "{text}");
-    assert!(text.contains("--- task (8 chars) ---\ndry task\n"), "{text}");
+    assert!(
+        text.contains(" --tools read\\,bash --no-session\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("--- task (8 chars) ---\ndry task\n"),
+        "{text}"
+    );
     assert!(!logs(&project).exists(), "dry run must not create logs");
     assert!(!project.join(".pi-run.lock").exists());
     assert_eq!(fs::read_dir(&project).unwrap().count(), 0);
@@ -882,8 +925,17 @@ fn status_subcommand_reports_the_newest_status_file() {
     assert!(text.contains("phase: done\n"), "{text}");
     assert!(text.contains("model: test/model\n"), "{text}");
     assert!(text.contains("session: ephemeral (sess-1)\n"), "{text}");
-    assert!(text.contains("aborted: false  stop_reason: stop  exit: 0\n"), "{text}");
-    assert!(text.contains(&format!("file: {}", one_log(&project, ".status.json").display())), "{text}");
+    assert!(
+        text.contains("aborted: false  stop_reason: stop  exit: 0\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "file: {}",
+            one_log(&project, ".status.json").display()
+        )),
+        "{text}"
+    );
 
     let mut missing = command();
     missing.arg("status").arg(root.path().join("nope"));
@@ -900,7 +952,11 @@ fn require_edits_outside_a_git_tree_is_refused_before_pi_starts() {
     let started = root.path().join("started");
     let stub = root.stub(
         "pi-stub",
-        &format!("printf started >\"{}\"\n{}", started.display(), sh_fixture(TEXT_STREAM)),
+        &format!(
+            "printf started >\"{}\"\n{}",
+            started.display(),
+            sh_fixture(TEXT_STREAM)
+        ),
     );
 
     let mut cmd = command();
@@ -978,6 +1034,10 @@ fn logs_creation_failure_is_exit_six_before_the_lock() {
         .env("PI_TIMEOUT", "0");
     let output = run(cmd);
     assert_eq!(output.status.code(), Some(6), "{}", stderr(&output));
-    assert!(stderr(&output).contains("could not create"), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("could not create"),
+        "{}",
+        stderr(&output)
+    );
     assert!(!project.join(".pi-run.lock").exists());
 }

@@ -71,11 +71,11 @@ pub async fn run(job: &Job, cfg: &Config, task_file: &Path) -> Result<Outcome, S
         .stdout(Stdio::null())
         .kill_on_drop(true);
 
-    if let Some(pi_bin) = &cfg.pi_bin {
-        command.env("PI_BIN", pi_bin.as_str());
+    if !cfg.pi_bin.is_empty() {
+        command.env("PI_BIN", cfg.pi_bin.as_str());
     }
-    if let Some(pi_model) = &cfg.pi_model {
-        command.env("PI_MODEL", pi_model.as_str());
+    if !cfg.pi_model.is_empty() {
+        command.env("PI_MODEL", cfg.pi_model.as_str());
     }
 
     match stderr_log(job, cfg) {

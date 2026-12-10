@@ -1,4 +1,7 @@
 //! Receipts, in the shape the TypeScript `makeReceipt` produces.
+//!
+//! Key order is part of the contract (the bridge replays stored bytes), so the
+//! struct field order is the `makeReceipt` order and `stop_reason` stays last.
 
 use serde::Serialize;
 
@@ -6,7 +9,7 @@ use crate::validate::Reason;
 use crate::{INVALID_RESULT_TOPIC, RESULT_PREFIX};
 
 /// One receipt. Field order matches `makeReceipt`, and `serde` keeps it.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Receipt {
     pub v: u8,
     pub job_id: String,
@@ -23,6 +26,8 @@ pub struct Receipt {
     pub attempt: i32,
     pub out: String,
     pub message: String,
+    /// Terminal receipts built by `finish_run` carry this last; absent is null.
+    pub stop_reason: Option<String>,
 }
 
 impl Receipt {
@@ -43,6 +48,7 @@ impl Receipt {
             attempt: 0,
             out: String::new(),
             message: String::new(),
+            stop_reason: None,
         }
     }
 
@@ -55,11 +61,32 @@ impl Receipt {
         receipt
     }
 
+    /// An intake refusal with an arbitrary reason string (budget, attempts).
+    pub fn refused(job_id: &str, reason: &str, message: Option<&str>) -> Self {
+        let mut receipt = Self::new(job_id, "error");
+        receipt.reason = Some(reason.to_string());
+        receipt.message = message
+            .map(str::to_string)
+            .unwrap_or_else(|| refusal_message(reason).to_string());
+        receipt
+    }
+
     /// The row is durable; the engine is about to start.
     pub fn claimed(job_id: &str) -> Self {
+        Self::claimed_attempt(job_id, 1)
+    }
+
+    pub fn claimed_attempt(job_id: &str, attempt: i64) -> Self {
         let mut receipt = Self::new(job_id, "claimed");
-        receipt.attempt = 1;
+        receipt.attempt = attempt as i32;
         receipt.message = "claimed".to_string();
+        receipt
+    }
+
+    /// A duplicate of a running job: the same state, but a different message.
+    pub fn already_running(job_id: &str, attempt: i64) -> Self {
+        let mut receipt = Self::claimed_attempt(job_id, attempt);
+        receipt.message = "already running".to_string();
         receipt
     }
 
@@ -75,8 +102,46 @@ impl Receipt {
         receipt.reason = reason.map(str::to_string);
         receipt.exit = exit;
         receipt.attempt = 1;
-        receipt.seconds = (seconds * 1000.0).round() / 1000.0;
+        receipt.seconds = round_seconds(seconds);
         receipt.message = reason_message(reason, exit);
+        receipt
+    }
+
+    /// Terminal receipt with the full run-record mapping applied.
+    #[allow(clippy::too_many_arguments)]
+    pub fn terminal_record(
+        job_id: &str,
+        state: &str,
+        reason: Option<&str>,
+        exit: i32,
+        seconds: f64,
+        verdict: i32,
+        turns: i32,
+        model: &str,
+        cost_usd: f64,
+        tokens_in: i64,
+        tokens_out: i64,
+        attempt: i64,
+        out: &str,
+        stop_reason: Option<&str>,
+    ) -> Self {
+        let mut receipt = Self::terminal(job_id, state, reason, exit, seconds);
+        receipt.verdict = verdict;
+        receipt.turns = turns;
+        receipt.model = model.to_string();
+        receipt.cost_usd = round_cost(cost_usd);
+        receipt.tokens_in = tokens_in;
+        receipt.tokens_out = tokens_out;
+        receipt.attempt = attempt as i32;
+        receipt.out = out.to_string();
+        receipt.stop_reason = stop_reason.map(str::to_string);
+        if let Some(stop_reason) = stop_reason.filter(|value| !value.is_empty()) {
+            receipt.message = format!(
+                "{}; stop_reason={}",
+                reason_message(reason, exit),
+                stop_reason
+            );
+        }
         receipt
     }
 
@@ -90,11 +155,19 @@ impl Receipt {
     }
 }
 
+pub fn round_seconds(seconds: f64) -> f64 {
+    (seconds * 1000.0).round() / 1000.0
+}
+
+pub fn round_cost(cost_usd: f64) -> f64 {
+    (cost_usd.max(0.0) * 1e8).round() / 1e8
+}
+
 pub fn result_topic(job_id: &str) -> String {
     if job_id.is_empty() {
         INVALID_RESULT_TOPIC.to_string()
     } else {
-        format!("{}{}", RESULT_PREFIX, job_id)
+        format!("{RESULT_PREFIX}{job_id}")
     }
 }
 
@@ -113,8 +186,12 @@ pub fn refusal_message(reason: &str) -> &str {
         "budget_refused" => "daily budget cannot cover this job cap",
         "attempts_exhausted" => "job id has used all attempts",
         "timeout_killed" => "deadline passed; process group signalled",
+        "cap_killed" => "cost cap reached; process group signalled",
         "pi_exit" => "pi-run returned nonzero",
         "spawn_failed" => "pi-run could not be started",
+        "empty_answer" => "pi-run produced no assistant text",
+        "no_changes" => "pi-run succeeded but changed nothing",
+        "abandoned" => "lease expired and the run did not report",
         "bridge_error" => "the bridge failed after claiming",
         _ => reason,
     }

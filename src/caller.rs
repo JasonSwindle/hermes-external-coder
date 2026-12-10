@@ -168,10 +168,7 @@ impl Transport for MqttTransport {
                         .iter()
                         .any(|code| !matches!(code, SubscribeReasonCode::Success(_)))
                     {
-                        return Err(TransportError(format!(
-                            "subscribe {} was refused",
-                            topic
-                        )));
+                        return Err(TransportError(format!("subscribe {} was refused", topic)));
                     }
                     return Ok(());
                 }
@@ -442,7 +439,6 @@ pub fn normalise_numbers(value: &Value) -> Value {
     }
 }
 
-
 /// A v4 UUID. `uuid`'s v4 feature would add a second `getrandom` generation to
 /// the lockfile, so read the kernel's random bytes and set the version/variant
 /// bits here instead.
@@ -594,9 +590,7 @@ pub async fn request<T: Transport, W: Write + ?Sized>(
     let total = (limit + grace).max(0.0);
 
     transport.subscribe(&topic).await?;
-    transport
-        .publish(JOB_TOPIC, body.clone(), false)
-        .await?;
+    transport.publish(JOB_TOPIC, body.clone(), false).await?;
 
     let deadline = Instant::now() + Duration::from_secs_f64(total);
     let mut last_republish = Instant::now();
@@ -614,10 +608,7 @@ pub async fn request<T: Transport, W: Write + ?Sized>(
             if now >= next {
                 republishes += 1;
                 last_republish = Instant::now();
-                if let Err(error) = transport
-                    .publish(JOB_TOPIC, body.clone(), false)
-                    .await
-                {
+                if let Err(error) = transport.publish(JOB_TOPIC, body.clone(), false).await {
                     // A failed republish is logged and not fatal: the deadline
                     // remains the authority.
                     eprintln!("mqtt-req: republish: {error}");
