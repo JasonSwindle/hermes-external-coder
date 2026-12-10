@@ -326,7 +326,7 @@ redelivery cases still go through `serve` rather than a private shortcut.
 
 ## Tests
 
-`cargo test` needs no broker and no engine: 135 tests across the validation,
+`cargo test` needs no broker and no engine: 185 tests across the validation,
 receipt shape, ledger dedupe, intake, run and client suites, plus the daemon-loop
 cases in `tests/bridge.rs` (in-process stub client and shell `PI_RUN`, so the ack order,
 redelivery and the stub smoke run are asserted from an observed event log). The
