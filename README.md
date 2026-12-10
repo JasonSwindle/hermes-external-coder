@@ -23,6 +23,7 @@ src/caller.rs       mqtt-req client, argv parsing, transport abstraction
 src/run.rs          pi-run v5 port: lock, spawn, status/run/trace, gates
 src/main.rs         argv[0] and subcommand dispatch
 tests/intake.rs     one test per reason code, orderings, redelivery
+tests/bridge.rs     daemon loop: ack order, refusals, duplicates, stub smoke
 tests/ledger.rs     in-memory ledger behaviour
 tests/receipt.rs    receipt shape, messages, topics
 tests/req.rs        client exit codes, ordering, republish cap, retained clear
@@ -150,7 +151,8 @@ Read once at startup. Missing host/port is a readable error and exit 1.
 6. Wait under `timeout_s`; on the deadline kill the child and reap it. The
    terminal receipt is published retained on `pi/results/<job_id>` with
    `state` (`ok` / `error`), `exit`, `reason` (`null`, `pi_exit`,
-   `timeout_killed`, `spawn_failed`, `bridge_error`), then the row is updated.
+   `timeout_killed`, `spawn_failed`, `bridge_error`), after the terminal row is
+   written and synced.
    Terminal receipts set `attempt = 1` and leave `model` / `cost_usd` / token
    fields at their `makeReceipt` defaults; reading the engine's run record is out
    of scope for this spike.
@@ -168,16 +170,57 @@ row therefore gets `INSERT OR IGNORE` = 0 and is answered **from the row**:
 - terminal (`ok` / `error`): the stored terminal receipt is republished
   byte-for-byte.
 
-The terminal receipt is published before the row is updated (the card's stated
-order), so a crash in that narrow window leaves the row `running`; a redelivery
-then replays `claimed` rather than spawning again.
+`Bridge::finish` writes the terminal row (`settle_job`, `ledger.finish`) and
+syncs it before publishing the retained terminal receipt. A crash in that window
+leaves a terminal row whose stored receipt a redelivery replays rather than
+spawning again.
+
+## Daemon loop, acknowledgement order and the stub client
+
+`external-coder bridge` builds a client, hands it to `Bridge`, and runs
+`Bridge::serve`: poll `Client::next_message`, handle each inbound `pi/jobs`
+message, and keep polling after a timeout. `None` is a timeout, not a shutdown;
+a reconnecting broker may deliver work later. A claimed job is spawned on its own
+task so the event loop keeps polling while the engine runs.
+
+The acknowledgement order is fixed for every arm of `handle_message`:
+
+1. `intake` validates and writes the durable ledger row (or the refusal row).
+2. `Ledger::sync` flushes it.
+3. The inbound message is acked.
+4. Only then does the first outbound publish (claimed, refusal, or stored
+   receipt replay) leave.
+
+A sync error is logged but never suppresses the ack: holding the PUBACK would
+park the broker's packet pump. In tests `Ledger::sync` is a no-op for `:memory:`,
+so the ordering is asserted through the ack probe and the stub's event log.
+
+`BRIDGE_CLIENT=stub` selects the deterministic in-process `StubClient` instead of
+the MQTT connector. The bridge smoke test (and `tests/bridge.rs`) drives the same
+`serve` loop with a shell stub as `PI_RUN`. The environment is:
+
+| Variable | Purpose |
+|---|---|
+| `BRIDGE_CLIENT=stub` | select the stub client |
+| `BRIDGE_STUB_JOB` | path to the one job JSON payload to deliver |
+| `BRIDGE_STUB_EVENTS` | path to the JSON-lines event log (subscribe/publish/ack) |
+| `MQTT_HOST`, `MQTT_PORT` | required by `Config`; no connection is made in stub mode |
+| `WORK_ROOT` | must contain the job's `project` directory |
+| `STATE_DIR` | ledger, task files and engine stderr |
+| `PI_RUN` | engine stub, invoked as `PI_RUN run <project_dir> <task_file>` |
+| `ALLOWED_TOOLS` | tool allowlist; the smoke test uses `read,bash` |
+
+In-process tests also use `StubClient::push_message` / `push_retained` to queue
+duplicates and `StubClient::deliver_retained` for a retained job, so retained and
+redelivery cases still go through `serve` rather than a private shortcut.
 
 ## Tests
 
-`cargo test` needs no broker and no engine: 73 tests across validation, receipt
-shape, ledger dedupe, the intake decision, and the 24 client acceptance tests in
-`tests/req.rs` (the fake transport is an in-memory broker, so ordering, the
-republish cap and the retained clear are asserted from an observed event log). Temp directories are made by hand
+`cargo test` needs no broker and no engine: 135 tests across the validation,
+receipt shape, ledger dedupe, intake, run and client suites, plus the daemon-loop
+cases in `tests/bridge.rs` (in-process stub client and shell `PI_RUN`, so the ack order,
+redelivery and the stub smoke run are asserted from an observed event log). The
+24 client acceptance tests in `tests/req.rs` use an in-memory broker. Temp directories are made by hand
 under `std::env::temp_dir()` (no `tempfile` dependency) and removed on drop.
 Ledger tests use `Connection::open_in_memory()`.
 

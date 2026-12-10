@@ -1,24 +1,36 @@
 //! The long-running MQTT v5 bridge entry point, moved out of `main.rs`.
 //!
-//! Behaviour is unchanged: configure, connect, subscribe, poll forever, exit 1
-//! on an error that escapes startup.
+//! The real client pumps its event loop in its own task, so this module only has
+//! to build the options, subscribe, and hand the client to the [`Bridge`].
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rumqttc::v5::mqttbytes::v5::ConnectProperties;
-use rumqttc::v5::mqttbytes::QoS;
-use rumqttc::v5::{AsyncClient, Event, Incoming, MqttOptions};
+use rumqttc::v5::MqttOptions;
 
 use crate::bridge::Bridge;
+use crate::client::Client;
 use crate::config::{Config, ConfigError};
 use crate::ledger::Ledger;
 use crate::JOB_TOPIC;
+use crate::{mqtt, stub};
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = Config::from_env().map_err(|error| ConfigError(format!("bridge: {error}")))?;
     std::fs::create_dir_all(&cfg.state_dir)?;
     let ledger = Ledger::open(&cfg.state_dir.join("ledger.db"))?;
+    let ledger = Arc::new(Mutex::new(ledger));
+
+    if let Some(stub) = stub::from_env() {
+        let client: Arc<dyn Client> = stub.clone();
+        let bridge = Arc::new(Bridge::new(Arc::new(cfg), ledger, client));
+        tokio::select! {
+            _ = bridge.clone().serve(Duration::from_millis(50)) => {}
+            _ = stub.wait_terminal() => {}
+        }
+        return Ok(());
+    }
 
     let mut options = MqttOptions::new(
         format!("pi-bridge-{}", std::process::id()),
@@ -27,6 +39,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
     options.set_keep_alive(Duration::from_secs(30));
     options.set_clean_start(true);
+    options.set_manual_acks(true);
     // Session expiry has no convenience setter in rumqttc 0.24; set it by hand.
     let properties = ConnectProperties {
         session_expiry_interval: Some(0),
@@ -40,41 +53,15 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    let (client, mut eventloop) = AsyncClient::new(options, 64);
-    client.subscribe(JOB_TOPIC, QoS::AtLeastOnce).await?;
+    let client = mqtt::connect(options);
+    client
+        .subscribe(JOB_TOPIC.to_string(), 1)
+        .await
+        .map_err(std::io::Error::other)?;
+    let client: Arc<dyn Client> = client;
 
-    let bridge = Arc::new(Bridge::new(
-        Arc::new(cfg),
-        Arc::new(Mutex::new(ledger)),
-        client,
-    ));
+    let bridge = Arc::new(Bridge::new(Arc::new(cfg), ledger, client));
     eprintln!("pi-mqtt-bridge: subscribed to {}", JOB_TOPIC);
-
-    let mut connected_once = false;
-    loop {
-        match eventloop.poll().await {
-            Ok(Event::Incoming(Incoming::ConnAck(_))) => {
-                // Clean start means the broker forgets the filter on reconnect.
-                if connected_once {
-                    if let Err(error) = bridge.client.subscribe(JOB_TOPIC, QoS::AtLeastOnce).await {
-                        eprintln!("mqtt: resubscribe: {error}");
-                    }
-                }
-                connected_once = true;
-            }
-            Ok(Event::Incoming(Incoming::Publish(publish))) => {
-                if &publish.topic[..] == JOB_TOPIC.as_bytes() {
-                    Arc::clone(&bridge)
-                        .handle(&publish.payload[..], publish.retain)
-                        .await;
-                }
-            }
-            Ok(_) => {}
-            Err(error) => {
-                // The event loop reconnects if we keep polling.
-                eprintln!("mqtt: {error}; reconnecting");
-                tokio::time::sleep(Duration::from_secs(2)).await;
-            }
-        }
-    }
+    bridge.serve(Duration::from_secs(1)).await;
+    Ok(())
 }
