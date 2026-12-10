@@ -12,6 +12,7 @@ the engine under a deadline, publish a receipt. The first Rust port card adds th
 Cargo.toml          exact `=` pins only
 src/lib.rs          shared constants
 src/config.rs       env parsing, fail-at-startup
+src/logging.rs      access/JSON action lines for the container
 src/validate.rs     port of TypeScript validateJob + canonicalUuid4
 src/receipt.rs      makeReceipt shape, reason messages, result topics
 src/ledger.rs       one SQLite row per job id; INSERT OR IGNORE dedupe
@@ -64,6 +65,49 @@ subscribe / publish failure, or missing broker configuration. A validation
 refusal prints only `mqtt-req: <reason code>` and publishes nothing.
 
 Line counts (hand-written, `wc -l`): `src/` 4525, `tests/` 2429, total 6954.
+
+## `external-coder bridge`
+
+`external-coder bridge [flags]` is the long-running service. It reads the broker
+from `MQTT_HOST` / `MQTT_PORT` (or `--host` / `--port`), applies the flags over
+the environment config, creates `STATE_DIR`, opens the ledger, repairs a previous
+life's reservations, refuses to fight a fresh heartbeat, subscribes, publishes
+`idle`, and serves.
+
+Flags:
+
+```
+--force                start over a fresh heartbeat instead of waiting it out
+--work-root PATH       override WORK_ROOT
+--state-dir PATH       override STATE_DIR
+--host HOST            override MQTT_HOST
+--port PORT            override MQTT_PORT (1..65535)
+--no-sweep             never sweep orphan processes after a job
+--log-level LEVEL      DEBUG, INFO, WARNING, ERROR or CRITICAL
+--log-format FORMAT    access (default) or json
+-h, --help             print the usage and exit 0
+```
+
+`access` writes one human line per action, `<event> job=<id-or-dash>` followed by
+` key=value`; INFO/DEBUG have no prefix, WARNING and above get a
+`WARNING `/`ERROR ` prefix. `json` writes one object per line at every level,
+`{"level":"info","ts":"2026-12-10T02:11:32+0000","event":"claimed","job":"<id>",...}`,
+with local time and a numeric offset. Action lines go to stdout; warnings and
+errors go to stderr so the stdout stream stays the action log.
+
+The heartbeat is retained on `HEARTBEAT_TOPIC`: `idle` (or `busy` with the live
+job id), every `HEARTBEAT_INTERVAL_S` (15 s by default). On exit the retained
+topic is cleared with a 0-byte publish. At startup the bridge probes that topic;
+if a heartbeat younger than `HEARTBEAT_STALE_S` is there, it waits (in 2 s steps)
+for it to go stale before taking over, and with `--force` it starts immediately.
+
+`JOB_TOPIC` and `HEARTBEAT_TOPIC` exist so a second bridge can run beside the
+deployed one without stealing its jobs or fighting over its retained status.
+Their defaults are the deployed names, `pi/jobs` and `pi/worker/status`, so the
+Python bridge and its callers are unaffected when the variables are unset.
+
+Exit codes: `0` clean shutdown, `1` configuration or connect/subscribe error,
+`2` usage error, `3` refused because a fresh heartbeat still holds the topic.
 
 ## `run`: the pi-run v5 port
 
@@ -128,6 +172,8 @@ Read once at startup. Missing host/port is a readable error and exit 1.
 | `MAX_JOB_COST_USD` | `10.0` | per-job cap |
 | `STATE_DIR` | `/opt/data/state/pi-runner` | ledger, task files, engine stderr |
 | `ALLOWED_TOOLS` | `read,bash` | not in the card's list; the card's "default allowlist" is configurable here |
+| `JOB_TOPIC` | `pi/jobs` | where the bridge subscribes and `req` publishes |
+| `HEARTBEAT_TOPIC` | `pi/worker/status` | retained idle/busy status and the incumbent probe |
 
 ## Behaviour
 

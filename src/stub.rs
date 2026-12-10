@@ -25,6 +25,7 @@ type AckProbe = Arc<dyn Fn(&Message) + Send + Sync>;
 
 #[derive(Clone)]
 struct PendingMessage {
+    topic: Option<String>,
     payload: Vec<u8>,
     retained: bool,
 }
@@ -64,6 +65,7 @@ impl StubClient {
         let events_file = events_path.as_deref().and_then(open_events);
         let mut messages = VecDeque::new();
         messages.push_back(PendingMessage {
+            topic: None,
             payload: job.into(),
             retained,
         });
@@ -83,6 +85,16 @@ impl StubClient {
         }
     }
 
+    /// A stub with nothing queued, for tests that only exercise heartbeats or
+    /// incumbent detection. Publish still needs a `next_message` call first.
+    pub fn empty() -> Self {
+        let stub = Self::new(Vec::<u8>::new(), None);
+        if let Ok(mut messages) = stub.state.messages.lock() {
+            messages.clear();
+        }
+        stub
+    }
+
     pub fn from_job(job: impl Into<Vec<u8>>) -> Self {
         Self::new(job, None)
     }
@@ -98,17 +110,31 @@ impl StubClient {
 
     /// Queue another inbound job, delivered after the messages already waiting.
     pub fn push_message(&self, job: impl Into<Vec<u8>>) {
-        self.push_pending(job.into(), false);
+        self.push_pending(None, job.into(), false);
     }
 
     /// Queue another inbound job as a retained message.
     pub fn push_retained(&self, job: impl Into<Vec<u8>>) {
-        self.push_pending(job.into(), true);
+        self.push_pending(None, job.into(), true);
     }
 
-    fn push_pending(&self, payload: Vec<u8>, retained: bool) {
+    /// Queue a message on an arbitrary topic, e.g. a retained heartbeat.
+    pub fn push_message_on(
+        &self,
+        topic: impl Into<String>,
+        payload: impl Into<Vec<u8>>,
+        retained: bool,
+    ) {
+        self.push_pending(Some(topic.into()), payload.into(), retained);
+    }
+
+    fn push_pending(&self, topic: Option<String>, payload: Vec<u8>, retained: bool) {
         if let Ok(mut messages) = self.state.messages.lock() {
-            messages.push_back(PendingMessage { payload, retained });
+            messages.push_back(PendingMessage {
+                topic,
+                payload,
+                retained,
+            });
         }
     }
 
@@ -307,9 +333,10 @@ impl Client for StubClient {
             if let Some(pending) = pending {
                 let state = Arc::clone(&self.state);
                 let ack: AckHandle = Arc::new(move || state.record_ack());
-                return Some(
-                    Message::new(JOB_TOPIC, pending.payload, pending.retained).with_ack(ack),
-                );
+                let topic = pending
+                    .topic
+                    .unwrap_or_else(|| JOB_TOPIC.to_string());
+                return Some(Message::new(topic, pending.payload, pending.retained).with_ack(ack));
             }
             if timeout_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(timeout_ms)).await;

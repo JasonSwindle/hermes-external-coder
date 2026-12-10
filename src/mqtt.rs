@@ -14,7 +14,6 @@ use tokio::sync::mpsc;
 use tokio::sync::Mutex;
 
 use crate::client::{Client, Message};
-use crate::JOB_TOPIC;
 
 pub struct MqttClient {
     client: AsyncClient,
@@ -23,13 +22,13 @@ pub struct MqttClient {
 
 impl MqttClient {
     /// Convenience alias for the free [`connect`] function.
-    pub fn connect(options: MqttOptions) -> Arc<Self> {
-        crate::mqtt::connect(options)
+    pub fn connect(options: MqttOptions, job_topic: String) -> Arc<Self> {
+        crate::mqtt::connect(options, job_topic)
     }
 }
 
 /// Connect and start pumping before returning. The caller subscribes afterwards.
-pub fn connect(options: MqttOptions) -> Arc<MqttClient> {
+pub fn connect(options: MqttOptions, job_topic: String) -> Arc<MqttClient> {
     let (client, mut eventloop) = AsyncClient::new(options, 64);
     let (tx, rx) = mpsc::unbounded_channel::<Message>();
     let pump_client = client.clone();
@@ -43,7 +42,9 @@ pub fn connect(options: MqttOptions) -> Arc<MqttClient> {
                     // subscribes the first time, so only reconnects need this.
                     if !first_connection {
                         if let Err(error) =
-                            pump_client.subscribe(JOB_TOPIC, QoS::AtLeastOnce).await
+                            pump_client
+                                .subscribe(job_topic.clone(), QoS::AtLeastOnce)
+                                .await
                         {
                             eprintln!("mqtt: resubscribe: {error}");
                         }

@@ -266,3 +266,50 @@ fn bridge_usage_contains_every_option() {
         assert!(usage.contains(option), "usage lacks {option}");
     }
 }
+
+#[test]
+fn bridge_argv_apply_sets_the_work_root_and_state_dir() {
+    let parsed = parse_bridge_argv(&argv(&["--work-root", "/w", "--state-dir", "/s"]))
+        .expect("parse");
+    let mut cfg = Config::for_tests(PathBuf::from("/tmp/base"));
+    parsed.args.apply(&mut cfg);
+    assert_eq!(cfg.work_root, PathBuf::from("/w"));
+    assert_eq!(cfg.state_dir, PathBuf::from("/s"));
+}
+
+#[test]
+fn bridge_argv_rejects_an_unknown_flag() {
+    let error = parse_bridge_argv(&argv(&["--nope"])).expect_err("unknown flag");
+    assert_eq!(error.0, "unrecognized arguments: --nope");
+}
+
+#[test]
+fn bridge_usage_names_every_flag() {
+    let usage = bridge_usage();
+    for flag in [
+        "--force",
+        "--work-root",
+        "--state-dir",
+        "--host",
+        "--port",
+        "--no-sweep",
+        "--log-level",
+        "--log-format",
+    ] {
+        assert!(usage.contains(flag), "usage lacks {flag}");
+    }
+}
+
+#[test]
+fn topic_names_come_from_the_environment() {
+    let mut pairs = required_broker().to_vec();
+    pairs.push(("JOB_TOPIC", "pi/canary/jobs"));
+    pairs.push(("HEARTBEAT_TOPIC", "pi/canary/worker/status"));
+    let cfg = config_from(&pairs).expect("topic overrides");
+    assert_eq!(cfg.job_topic, "pi/canary/jobs");
+    assert_eq!(cfg.heartbeat_topic, "pi/canary/worker/status");
+
+    let cfg = config_from(&required_broker()).expect("defaults");
+    assert_eq!(cfg.job_topic, "pi/jobs");
+    assert_eq!(cfg.heartbeat_topic, "pi/worker/status");
+}

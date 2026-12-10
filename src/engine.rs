@@ -66,14 +66,26 @@ pub fn task_file(job: &Job, cfg: &Config) -> io::Result<PathBuf> {
 /// concurrent sweep sees the fresh wrapper as a live job.
 pub fn spawn(job: &Job, cfg: &Config, task_file: &Path) -> Result<Spawned, SpawnError> {
     let mut command = Command::new(cfg.pi_run.as_str());
+    // The engine and every tool it runs are a separate trust domain: never inherit
+    // the bridge's environment, which carries MQTT_PASSWORD/MQTT_USERNAME/TOKEN.
+    // PATH and HOME are the only ambient values a toolchain needs; cfg.env_extra is
+    // the operator's explicit allow-list.
     command
         .arg("run")
         .arg(&job.project_dir)
         .arg(task_file)
         .current_dir(&job.project_dir)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", std::env::var("HOME").unwrap_or_default());
+    for (name, value) in &cfg.env_extra {
+        command.env(name, value);
+    }
+    command
         // pi-run: <= 0 means no deadline; the bridge owns time.
         .env("PI_TIMEOUT", "0")
         .env("PI_TOOLS", job.tools.as_str())
+        // A no-op after env_clear; kept because pi-run gives this name meaning.
         .env_remove("PI_REQUIRE_EDITS")
         .stdin(Stdio::null())
         .stdout(Stdio::null())

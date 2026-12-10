@@ -571,6 +571,17 @@ pub async fn request<T: Transport, W: Write + ?Sized>(
     job_id: &str,
     options: RequestOptions<'_, W>,
 ) -> Result<i32, TransportError> {
+    request_on(transport, job, job_id, JOB_TOPIC, options).await
+}
+
+/// As [`request`], publishing to the configured job topic instead of `pi/jobs`.
+pub async fn request_on<T: Transport, W: Write + ?Sized>(
+    transport: &mut T,
+    job: &Value,
+    job_id: &str,
+    job_topic: &str,
+    options: RequestOptions<'_, W>,
+) -> Result<i32, TransportError> {
     let RequestOptions {
         timeout_s,
         grace_s,
@@ -590,7 +601,7 @@ pub async fn request<T: Transport, W: Write + ?Sized>(
     let total = (limit + grace).max(0.0);
 
     transport.subscribe(&topic).await?;
-    transport.publish(JOB_TOPIC, body.clone(), false).await?;
+    transport.publish(job_topic, body.clone(), false).await?;
 
     let deadline = Instant::now() + Duration::from_secs_f64(total);
     let mut last_republish = Instant::now();
@@ -608,7 +619,7 @@ pub async fn request<T: Transport, W: Write + ?Sized>(
             if now >= next {
                 republishes += 1;
                 last_republish = Instant::now();
-                if let Err(error) = transport.publish(JOB_TOPIC, body.clone(), false).await {
+                if let Err(error) = transport.publish(job_topic, body.clone(), false).await {
                     // A failed republish is logged and not fatal: the deadline
                     // remains the authority.
                     eprintln!("mqtt-req: republish: {error}");
@@ -764,10 +775,11 @@ where
         }
     };
 
-    let result = request(
+    let result = request_on(
         &mut transport,
         &job,
         &validated.job_id,
+        &cfg.job_topic,
         RequestOptions {
             timeout_s: Some(validated.timeout_s as f64),
             grace_s: None,

@@ -21,6 +21,7 @@ use pi_mqtt_bridge::bridge::{Bridge, Live};
 use pi_mqtt_bridge::client::Client;
 use pi_mqtt_bridge::config::Config;
 use pi_mqtt_bridge::ledger::{now_seconds, JobRow, Ledger};
+use pi_mqtt_bridge::logging::{Level, Logger};
 use pi_mqtt_bridge::stub::StubClient;
 use pi_mqtt_bridge::supervisor;
 use pi_mqtt_bridge::HEARTBEAT_TOPIC;
@@ -554,6 +555,13 @@ async fn bridge_binary_stub_smoke_ends_with_one_terminal_receipt() {
         .env("STATE_DIR", root.join("state"))
         .env("PI_RUN", &pi_run)
         .env("ALLOWED_TOOLS", "read,bash")
+        .env_remove("JOB_TOPIC")
+        .env_remove("HEARTBEAT_TOPIC")
+        .env_remove("LOG_LEVEL")
+        .env_remove("LOG_FORMAT")
+        .env_remove("SWEEP")
+        .env_remove("REQUIRE_TOKEN")
+        .env_remove("TOKEN")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -604,6 +612,110 @@ async fn bridge_binary_stub_smoke_ends_with_one_terminal_receipt() {
             .iter()
             .any(|event| event["kind"] == "ack"),
         "an ack must precede the terminal publish: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn claimed_and_receipt_go_through_the_logger() {
+    let root = TempRoot::new("json-actions");
+    root.make_dir("work/proj");
+    root.make_dir("state");
+    let pi_run = root.script("pi-run.sh", "exit 0");
+    let job_id = unique_job_id();
+    let payload = job_payload(&job_id);
+    let job_path = root.write(
+        "job.json",
+        std::str::from_utf8(&payload).expect("job payload is UTF-8"),
+    );
+    let events_path = root.join("events.jsonl");
+    let stdout_path = root.join("stdout.log");
+    let stderr_path = root.join("stderr.log");
+    let stdout = fs::File::create(&stdout_path).expect("stdout log");
+    let stderr = fs::File::create(&stderr_path).expect("stderr log");
+
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_external-coder"))
+        .arg("bridge")
+        .arg("--log-format")
+        .arg("json")
+        .env("BRIDGE_CLIENT", "stub")
+        .env("BRIDGE_STUB_JOB", &job_path)
+        .env("BRIDGE_STUB_EVENTS", &events_path)
+        .env("MQTT_HOST", "127.0.0.1")
+        .env("MQTT_PORT", "1883")
+        .env("WORK_ROOT", root.join("work"))
+        .env("STATE_DIR", root.join("state"))
+        .env("PI_RUN", &pi_run)
+        .env("ALLOWED_TOOLS", "read,bash")
+        .env_remove("JOB_TOPIC")
+        .env_remove("HEARTBEAT_TOPIC")
+        .env_remove("LOG_LEVEL")
+        .env_remove("LOG_FORMAT")
+        .env_remove("SWEEP")
+        .env_remove("REQUIRE_TOKEN")
+        .env_remove("TOKEN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr))
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn external-coder bridge");
+
+    let status = match tokio::time::timeout(Duration::from_secs(20), child.wait()).await {
+        Ok(result) => result.expect("wait for the bridge binary"),
+        Err(_) => {
+            let _ = child.kill().await;
+            panic!("json logging run did not finish within 20s");
+        }
+    };
+    assert!(status.success(), "bridge exited with {status}");
+
+    let json_lines = |path: &Path| -> Vec<Value> {
+        fs::read_to_string(path)
+            .expect("read log")
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                let value: Value = serde_json::from_str(line)
+                    .unwrap_or_else(|error| panic!("plain log line {line:?}: {error}"));
+                assert!(value.is_object(), "log line is not an object: {line}");
+                value
+            })
+            .collect()
+    };
+
+    // Both streams are container log output, so every line must be one object.
+    let stdout_lines = json_lines(&stdout_path);
+    let _stderr_lines = json_lines(&stderr_path);
+
+    let claimed = stdout_lines
+        .iter()
+        .find(|line| line["event"] == "claimed")
+        .expect("a claimed action line");
+    assert_eq!(claimed["job"], job_id);
+    assert_eq!(claimed["attempt"], 1);
+
+    let receipt = stdout_lines
+        .iter()
+        .find(|line| line["event"] == "receipt:ok")
+        .expect("a receipt action line");
+    assert_eq!(receipt["job"], job_id);
+    assert!(receipt["reason"].is_null(), "reason is null: {receipt}");
+
+    // The job outcomes themselves are unchanged by routing through the logger.
+    let text = fs::read_to_string(&events_path).expect("events file");
+    let events: Vec<Value> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("event is JSON"))
+        .collect();
+    let result_topic = format!("pi/results/{job_id}");
+    assert!(
+        events.iter().any(|event| {
+            event["kind"] == "publish"
+                && event["topic"] == result_topic.as_str()
+                && publish_payload(event)["state"] == "ok"
+        }),
+        "the stub still publishes terminal ok: {events:?}"
     );
 }
 
@@ -1480,6 +1592,63 @@ exit 0
     server.abort();
 }
 
+// The engine gets only PATH/HOME from the bridge's ambient environment plus the
+// operator's explicit additions: broker credentials and the job token stay here.
+#[tokio::test]
+async fn engine_does_not_inherit_the_bridge_environment() {
+    let root = TempRoot::new("engine-env");
+    root.make_dir("work/proj");
+    root.make_dir("state");
+    let pi_run = root.script("engine.sh", "env > engine-env.txt");
+    let cfg = config(&root, &pi_run);
+    let ledger = Arc::new(Mutex::new(Ledger::open_in_memory().expect("ledger")));
+    let job_id = unique_job_id();
+    let stub = StubClient::from_job(job_payload(&job_id));
+
+    let password = "engine-env-mqtt-password-sentinel";
+    let probe = "engine-env-leak-probe-sentinel";
+    // Unique names: no other test reads or writes either variable.
+    std::env::set_var("MQTT_PASSWORD", password);
+    std::env::set_var("PI_LEAK_PROBE", probe);
+
+    let bridge = bridge(cfg, Arc::clone(&ledger), &stub);
+    let server = serve(&bridge);
+    let terminal = stub.wait_terminal_for(WAIT).await;
+    server.abort();
+    std::env::remove_var("MQTT_PASSWORD");
+    std::env::remove_var("PI_LEAK_PROBE");
+
+    assert!(terminal, "terminal receipt");
+    let engine_env = fs::read_to_string(root.join("work/proj/engine-env.txt"))
+        .expect("the engine writes its environment");
+    assert!(
+        !engine_env
+            .lines()
+            .any(|line| line.starts_with("MQTT_PASSWORD=")),
+        "the bridge's broker password reached the engine: {engine_env}"
+    );
+    assert!(
+        !engine_env.contains(probe),
+        "an unrelated bridge variable reached the engine: {engine_env}"
+    );
+    assert!(
+        engine_env.lines().any(|line| line.starts_with("PATH=")),
+        "PATH must be present: {engine_env}"
+    );
+    assert!(
+        engine_env.lines().any(|line| line.starts_with("HOME=")),
+        "HOME must be present: {engine_env}"
+    );
+    assert!(
+        engine_env.lines().any(|line| line == "PI_TIMEOUT=0"),
+        "the bridge owns the deadline: {engine_env}"
+    );
+    assert!(
+        engine_env.lines().any(|line| line == "PI_TOOLS=read"),
+        "the job's tools must reach the engine: {engine_env}"
+    );
+}
+
 // Bullet 2: the finishing job only sweeps when `cfg.sweep` is on.
 #[tokio::test]
 async fn sweep_runs_only_when_configured() {
@@ -1602,3 +1771,254 @@ while true; do sleep 1; done
     server.abort();
 }
 
+
+
+// ---------------------------------------------------------------------------
+// Logging
+// ---------------------------------------------------------------------------
+
+fn is_local_ts(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 24 {
+        return false;
+    }
+    let digits = |range: std::ops::Range<usize>| {
+        bytes[range].iter().all(|byte| byte.is_ascii_digit())
+    };
+    bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[10] == b'T'
+        && bytes[13] == b':'
+        && bytes[16] == b':'
+        && matches!(bytes[19], b'+' | b'-')
+        && digits(0..4)
+        && digits(5..7)
+        && digits(8..10)
+        && digits(11..13)
+        && digits(14..16)
+        && digits(17..19)
+        && digits(20..24)
+}
+
+#[test]
+fn json_log_line_is_one_valid_object() {
+    let logger = Logger::new("INFO", "json").expect("json logger");
+    let line = logger.render(Level::Info, "claimed", Some("job-1"), &[("attempt", json!(2))]);
+    let value: Value = serde_json::from_str(&line).expect("one JSON object");
+    assert!(value.is_object(), "not an object: {line}");
+    assert_eq!(value["level"], "info");
+    assert_eq!(value["event"], "claimed");
+    assert_eq!(value["job"], "job-1");
+    assert_eq!(value["attempt"], 2);
+    let ts = value["ts"].as_str().expect("ts is a string");
+    assert!(is_local_ts(ts), "ts is not a local timestamp: {ts}");
+
+    let line = logger.render(Level::Info, "start", None, &[]);
+    let value: Value = serde_json::from_str(&line).expect("one JSON object");
+    assert!(value["job"].is_null(), "a missing job is null: {line}");
+}
+
+#[test]
+fn access_log_prefixes_only_warnings() {
+    let logger = Logger::new("DEBUG", "access").expect("access logger");
+    let info = logger.render(Level::Info, "claimed", None, &[]);
+    assert_eq!(info, "claimed job=-");
+    assert!(!info.starts_with("WARNING "));
+    let warning = logger.render(Level::Warning, "claimed", None, &[]);
+    assert!(warning.starts_with("WARNING "), "{warning}");
+    assert!(warning.contains("job=-"), "{warning}");
+    let with_job = logger.render(Level::Info, "claimed", Some("job-1"), &[("attempt", json!(1))]);
+    assert_eq!(with_job, "claimed job=job-1 attempt=1");
+}
+
+#[test]
+fn logger_level_filters_info() {
+    let info = Logger::new("INFO", "access").expect("info logger");
+    assert!(info.enabled(Level::Info));
+    assert!(!info.enabled(Level::Debug));
+    assert!(info.enabled(Level::Error));
+
+    let debug = Logger::new("DEBUG", "access").expect("debug logger");
+    assert!(debug.enabled(Level::Debug));
+    assert!(debug.enabled(Level::Info));
+
+    let error = Logger::new("TRACE", "access").expect_err("unknown level");
+    assert!(
+        error.contains("DEBUG, INFO, WARNING, ERROR, CRITICAL"),
+        "{error}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Heartbeat, incumbent detection and topic filtering
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn heartbeat_publishes_retained_idle_then_busy_with_the_job_id() {
+    let root = TempRoot::new("heartbeat-idle-busy");
+    root.make_dir("work/proj");
+    root.make_dir("state");
+    let pi_run = root.script("pi-run.sh", "exit 0");
+    let cfg = config(&root, &pi_run);
+    let heartbeat_topic = cfg.heartbeat_topic.clone();
+    assert_eq!(heartbeat_topic, HEARTBEAT_TOPIC);
+    let ledger = Arc::new(Mutex::new(Ledger::open_in_memory().expect("ledger")));
+    let stub = StubClient::empty();
+    let bridge = bridge(cfg, ledger, &stub);
+
+    // Enable the stub's publish guard.
+    let _ = stub.next_message(0).await;
+    bridge.heartbeat_once().await;
+    let idle = heartbeat_publishes(&stub).pop().expect("an idle heartbeat");
+    let idle_payload = publish_payload(&idle);
+    assert_eq!(idle_payload["state"], "idle");
+    assert!(idle_payload["job_id"].is_null());
+    assert_eq!(idle["retain"].as_bool(), Some(true));
+    assert_eq!(idle["topic"].as_str(), Some(heartbeat_topic.as_str()));
+
+    let job_id = unique_job_id();
+    bridge.live.lock().expect("live lock").insert(
+        job_id.clone(),
+        Live {
+            pid: 0,
+            pgid: 0,
+            start_time: None,
+        },
+    );
+    bridge.heartbeat_once().await;
+    let busy = heartbeat_publishes(&stub).pop().expect("a busy heartbeat");
+    let busy_payload = publish_payload(&busy);
+    assert_eq!(busy_payload["state"], "busy");
+    assert_eq!(busy_payload["job_id"], job_id.as_str());
+    assert_eq!(busy["retain"].as_bool(), Some(true));
+}
+
+#[tokio::test]
+async fn check_incumbent_accepts_a_fresh_retained_heartbeat() {
+    let root = TempRoot::new("incumbent-fresh");
+    root.make_dir("work/proj");
+    root.make_dir("state");
+    let pi_run = root.script("pi-run.sh", "exit 0");
+    let cfg = config(&root, &pi_run);
+    let heartbeat_topic = cfg.heartbeat_topic.clone();
+    let ledger = Arc::new(Mutex::new(Ledger::open_in_memory().expect("ledger")));
+    let stub = StubClient::empty();
+    let bridge = bridge(cfg, ledger, &stub);
+
+    stub.push_message_on(
+        heartbeat_topic,
+        json!({"ts": now_seconds(), "state": "idle"}).to_string(),
+        true,
+    );
+    assert!(bridge.check_incumbent(1000).await);
+    assert_eq!(stub.ack_count(), 1, "the heartbeat must be acked");
+    assert!(
+        stub.events()
+            .iter()
+            .any(|event| event["kind"] == "subscribe"),
+        "the check subscribes before reading"
+    );
+}
+
+#[tokio::test]
+async fn check_incumbent_rejects_a_stale_or_non_retained_heartbeat() {
+    let root = TempRoot::new("incumbent-stale");
+    root.make_dir("work/proj");
+    root.make_dir("state");
+    let pi_run = root.script("pi-run.sh", "exit 0");
+    let cfg = config(&root, &pi_run);
+    let heartbeat_topic = cfg.heartbeat_topic.clone();
+    let stale = now_seconds() - cfg.heartbeat_stale_s - 1.0;
+    let ledger = Arc::new(Mutex::new(Ledger::open_in_memory().expect("ledger")));
+
+    let stub = StubClient::empty();
+    let stale_bridge = bridge(cfg.clone(), Arc::clone(&ledger), &stub);
+    stub.push_message_on(
+        heartbeat_topic.clone(),
+        json!({"ts": stale}).to_string(),
+        true,
+    );
+    assert!(
+        !stale_bridge.check_incumbent(1000).await,
+        "a stale heartbeat is not an incumbent"
+    );
+    assert_eq!(stub.ack_count(), 1);
+
+    let stub = StubClient::empty();
+    let not_retained = bridge(cfg.clone(), Arc::clone(&ledger), &stub);
+    stub.push_message_on(
+        heartbeat_topic.clone(),
+        json!({"ts": now_seconds()}).to_string(),
+        false,
+    );
+    assert!(
+        !not_retained.check_incumbent(1000).await,
+        "a non-retained heartbeat is not an incumbent"
+    );
+
+    let stub = StubClient::empty();
+    let other_topic = bridge(cfg, ledger, &stub);
+    stub.push_message_on(
+        "pi/other/worker/status",
+        json!({"ts": now_seconds()}).to_string(),
+        true,
+    );
+    assert!(
+        !other_topic.check_incumbent(1000).await,
+        "a heartbeat on another topic is not an incumbent"
+    );
+}
+
+#[tokio::test]
+async fn serve_acks_and_ignores_a_heartbeat_message() {
+    let root = TempRoot::new("serve-heartbeat");
+    root.make_dir("work/proj");
+    root.make_dir("state");
+    let pi_run = root.script("pi-run.sh", "exit 0");
+    let cfg = config(&root, &pi_run);
+    let heartbeat_topic = cfg.heartbeat_topic.clone();
+    let ledger = Arc::new(Mutex::new(Ledger::open_in_memory().expect("ledger")));
+    let stub = StubClient::empty();
+    let bridge = bridge(cfg, ledger, &stub);
+    stub.push_message_on(
+        heartbeat_topic,
+        json!({"ts": now_seconds(), "state": "idle"}).to_string(),
+        true,
+    );
+
+    let server = serve(&bridge);
+    wait_for(|| stub.ack_count() == 1, "the heartbeat to be acked").await;
+    server.abort();
+
+    assert!(
+        !publishes(&stub).iter().any(|event| {
+            event["topic"].as_str() == Some("pi/results/invalid")
+        }),
+        "a heartbeat must never become a bad_json refusal: {:?}",
+        stub.events()
+    );
+    assert_eq!(stub.ack_count(), 1);
+}
+
+#[tokio::test]
+async fn shutdown_clears_the_configured_heartbeat_topic() {
+    let root = TempRoot::new("shutdown-topic");
+    root.make_dir("work/proj");
+    root.make_dir("state");
+    let pi_run = root.script("pi-run.sh", "exit 0");
+    let mut cfg = config(&root, &pi_run);
+    cfg.heartbeat_topic = "pi/canary/worker/status".to_string();
+    let ledger = Arc::new(Mutex::new(Ledger::open_in_memory().expect("ledger")));
+    let stub = StubClient::empty();
+    let bridge = bridge(cfg, ledger, &stub);
+    let _ = stub.next_message(0).await;
+
+    bridge.shutdown(libc::SIGTERM, false).await;
+    let cleared = publishes(&stub)
+        .into_iter()
+        .filter(|event| event["topic"].as_str() == Some("pi/canary/worker/status"))
+        .last()
+        .expect("a heartbeat clear publish");
+    assert_eq!(cleared["payload"].as_str(), Some(""));
+    assert_eq!(cleared["retain"].as_bool(), Some(true));
+}

@@ -22,10 +22,10 @@ use crate::config::Config;
 use crate::engine;
 use crate::intake::{self, Intake, Outbound};
 use crate::ledger::{self, FinishOptions, JobRow, Ledger};
+use crate::logging::{self, Logger};
 use crate::receipt::Receipt;
 use crate::supervisor;
 use crate::validate::Job;
-use crate::HEARTBEAT_TOPIC;
 
 /// A live job's process identity, recorded at the fork.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +64,8 @@ pub struct Bridge {
     pub sweep_root: AtomicI32,
     /// A test seam: park a matching task after the fork/registration and before watch.
     pub spawn_park: Mutex<Option<(String, Duration)>>,
+    /// The container log: replaced by `bridge_run` with the configured logger.
+    pub log: logging::Logger,
 
     spawn_count: AtomicUsize,
     sync_count: AtomicUsize,
@@ -86,6 +88,7 @@ impl Bridge {
             sweep_filter: Mutex::new(None),
             sweep_root: AtomicI32::new(1),
             spawn_park: Mutex::new(None),
+            log: Logger::new("INFO", "access").expect("default logger"),
             spawn_count: AtomicUsize::new(0),
             sync_count: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
@@ -153,7 +156,7 @@ impl Bridge {
         // A sync failure is logged, but it must never suppress the ack: holding the
         // PUBACK would park the broker's packet pump.
         if let Err(error) = self.sync() {
-            eprintln!("ledger: sync: {error}");
+            self.log.warning(&format!("ledger: sync: {error}"));
         }
         self.client.ack(&message);
 
@@ -164,7 +167,8 @@ impl Bridge {
         match decision {
             Intake::Ignore => {}
             Intake::Retained { job_id } => {
-                eprintln!("refused:retained_job job={}", job_id_or_dash(&job_id));
+                self.log
+                    .info_action("refused:retained_job", Some(job_id_or_dash(&job_id)), &[]);
             }
             Intake::Refused {
                 job_id,
@@ -172,7 +176,11 @@ impl Bridge {
                 receipt,
                 ..
             } => {
-                eprintln!("refused:{reason} job={}", job_id_or_dash(&job_id));
+                self.log.info_action(
+                    &format!("refused:{reason}"),
+                    Some(job_id_or_dash(&job_id)),
+                    &[],
+                );
                 let outbound = Outbound::from_receipt(&receipt);
                 self.publish(&outbound).await;
             }
@@ -186,7 +194,11 @@ impl Bridge {
             } => {
                 let outbound = Outbound::from_receipt(&receipt);
                 self.publish(&outbound).await;
-                eprintln!("claimed job={} attempt={attempt}", job.job_id);
+                self.log.info_action(
+                    "claimed",
+                    Some(&job.job_id),
+                    &[("attempt", json!(attempt))],
+                );
                 lock(&self.tasks).insert(job.job_id.clone());
                 let bridge = Arc::clone(self);
                 tokio::spawn(async move {
@@ -208,7 +220,15 @@ impl Bridge {
                 _ = self.stop_notify.notified() => return,
                 message = self.client.next_message(poll_ms) => {
                     match message {
-                        Some(message) => Arc::clone(&self).handle_message(message).await,
+                        Some(message) => {
+                            // The bridge subscribes to its own heartbeat topic; those
+                            // messages are not jobs and must not reach `intake`.
+                            if message.topic != self.cfg.job_topic {
+                                self.client.ack(&message);
+                            } else {
+                                Arc::clone(&self).handle_message(message).await;
+                            }
+                        }
                         None => continue,
                     }
                 }
@@ -243,7 +263,8 @@ impl Bridge {
             )
             .await
         {
-            eprintln!("mqtt: publish {}: {error}", outbound.topic);
+            self.log
+                .warning(&format!("mqtt: publish {}: {error}", outbound.topic));
         }
     }
 
@@ -328,7 +349,8 @@ impl Bridge {
             if let Err(error) =
                 ledger.set_process(&job_id, i64::from(pid), start_time, Some(i64::from(pgid)))
             {
-                eprintln!("ledger: set_process job={job_id}: {error}");
+                self.log
+                    .warning(&format!("ledger: set_process job={job_id}: {error}"));
             }
         }
 
@@ -365,7 +387,8 @@ impl Bridge {
             let root = self.sweep_root.load(Ordering::SeqCst);
             let victims = self.sweep(root);
             if !victims.is_empty() {
-                eprintln!("reaped count={}", victims.len());
+                self.log
+                    .info_action("reaped", None, &[("count", json!(victims.len()))]);
             }
         }
     }
@@ -423,7 +446,10 @@ impl Bridge {
                 {
                     let ledger = lock(&self.ledger);
                     if let Err(error) = ledger.progress(&job.job_id, cost, tokens_in, tokens_out) {
-                        eprintln!("ledger: progress job={}: {error}", job.job_id);
+                        self.log.warning(&format!(
+                            "ledger: progress job={}: {error}",
+                            job.job_id
+                        ));
                     }
                 }
                 if cost >= cap {
@@ -457,7 +483,7 @@ impl Bridge {
             pgid,
             victims: victims.clone(),
         });
-        eprintln!("{kind} job={job_id}");
+        self.log.info_action(kind, Some(job_id), &[]);
 
         let margin = duration_from_secs(self.cfg.kill_margin_s);
         let deadline = Instant::now() + margin;
@@ -506,7 +532,9 @@ impl Bridge {
                 break (path, Some(json!({})));
             }
             if Instant::now() >= deadline {
-                eprintln!("run_record_missing job={job_id}; finishing from the process exit");
+                self.log.warning(&format!(
+                    "run_record_missing job={job_id}; finishing from the process exit"
+                ));
                 break (path, Some(json!({})));
             }
             tokio::time::sleep(duration_from_secs(self.cfg.poll_s.min(0.25))).await;
@@ -779,17 +807,24 @@ impl Bridge {
         {
             let ledger = lock(&self.ledger);
             if let Err(error) = ledger.settle_job(job_id, cap, cost, Some(now)) {
-                eprintln!("ledger: settle job={job_id} {error}");
+                self.log
+                    .warning(&format!("ledger: settle job={job_id} {error}"));
             }
             if let Err(error) = ledger.finish(job_id, state, options) {
-                eprintln!("ledger: finish job={job_id} {error}");
+                self.log
+                    .warning(&format!("ledger: finish job={job_id} {error}"));
             }
             if let Err(error) = ledger.sync() {
-                eprintln!("ledger: sync finish job={job_id} {error}");
+                self.log
+                    .warning(&format!("ledger: sync finish job={job_id} {error}"));
             }
         }
         self.publish(&outbound).await;
-        eprintln!("receipt:{state} job={job_id} reason={reason:?}");
+        self.log.info_action(
+            &format!("receipt:{state}"),
+            Some(job_id),
+            &[("reason", json!(reason))],
+        );
     }
 
     // -- leases ------------------------------------------------------------
@@ -800,7 +835,8 @@ impl Bridge {
         let expired = {
             let ledger = lock(&self.ledger);
             if let Err(error) = ledger.reconcile_reservations(Some(now)) {
-                eprintln!("ledger: reconcile reservations: {error}");
+                self.log
+                    .warning(&format!("ledger: reconcile reservations: {error}"));
             }
             ledger.running_expired(Some(now)).unwrap_or_default()
         };
@@ -835,31 +871,57 @@ impl Bridge {
                     let ledger = lock(&self.ledger);
                     // Release before finish: the dead branch must not leave a hold.
                     if let Err(error) = ledger.release_job(&row.job_id, Some(now), cap) {
-                        eprintln!("ledger: release job={} {error}", row.job_id);
+                        self.log.warning(&format!(
+                            "ledger: release job={} {error}",
+                            row.job_id
+                        ));
                     }
                     if let Err(error) = ledger.finish(&row.job_id, "dead", options) {
-                        eprintln!("ledger: finish dead job={} {error}", row.job_id);
+                        self.log.warning(&format!(
+                            "ledger: finish dead job={} {error}",
+                            row.job_id
+                        ));
                     }
                     if let Err(error) = ledger.sync() {
-                        eprintln!("ledger: sync dead job={} {error}", row.job_id);
+                        self.log.warning(&format!(
+                            "ledger: sync dead job={} {error}",
+                            row.job_id
+                        ));
                     }
                 }
                 self.publish(&outbound).await;
-                eprintln!("abandoned job={} outcome=dead", row.job_id);
+                self.log.info_action(
+                    "abandoned",
+                    Some(&row.job_id),
+                    &[("outcome", json!("dead"))],
+                );
             } else {
                 let ledger = lock(&self.ledger);
                 // The retry reserves again at admission; keeping this hold across the
                 // requeue would make the job compete with its own ghost for budget.
                 if let Err(error) = ledger.release_job(&row.job_id, Some(now), cap) {
-                    eprintln!("ledger: release job={} {error}", row.job_id);
+                    self.log.warning(&format!(
+                        "ledger: release job={} {error}",
+                        row.job_id
+                    ));
                 }
                 if let Err(error) = ledger.requeue(&row.job_id) {
-                    eprintln!("ledger: requeue job={} {error}", row.job_id);
+                    self.log.warning(&format!(
+                        "ledger: requeue job={} {error}",
+                        row.job_id
+                    ));
                 }
                 if let Err(error) = ledger.sync() {
-                    eprintln!("ledger: sync requeue job={} {error}", row.job_id);
+                    self.log.warning(&format!(
+                        "ledger: sync requeue job={} {error}",
+                        row.job_id
+                    ));
                 }
-                eprintln!("abandoned job={} outcome=requeued", row.job_id);
+                self.log.info_action(
+                    "abandoned",
+                    Some(&row.job_id),
+                    &[("outcome", json!("requeued"))],
+                );
             }
         }
         changed
@@ -880,7 +942,10 @@ impl Bridge {
                 intake::rehydrate(&row, self.cfg.as_ref(), &ledger)
             };
             if let Err(error) = self.sync() {
-                eprintln!("ledger: sync drain job={}: {error}", row.job_id);
+                self.log.warning(&format!(
+                    "ledger: sync drain job={}: {error}",
+                    row.job_id
+                ));
             }
             self.dispatch(decision).await;
         }
@@ -894,9 +959,9 @@ impl Bridge {
         if root == 1 && own != 1 {
             // In production the bridge IS pid 1, so a pid-1-rooted walk reaps exactly
             // the orphans it should. Anywhere else it reaches the host's init.
-            eprintln!(
+            self.log.warning(&format!(
                 "refusing to sweep from pid 1: this process is {own}, not the container init"
-            );
+            ));
             return Vec::new();
         }
 
@@ -972,15 +1037,51 @@ impl Bridge {
         if let Err(error) = self
             .client
             .publish(
-                HEARTBEAT_TOPIC.to_string(),
+                self.cfg.heartbeat_topic.clone(),
                 payload.to_string().into_bytes(),
                 1,
                 true,
             )
             .await
         {
-            eprintln!("mqtt: heartbeat: {error}");
+            self.log.warning(&format!("mqtt: heartbeat: {error}"));
         }
+    }
+
+    /// True when the retained heartbeat on `cfg.heartbeat_topic` is younger than
+    /// `heartbeat_stale_s`. A message that is not retained, is on another topic, is
+    /// not JSON, or has no finite `ts` is not an incumbent.
+    pub async fn check_incumbent(&self, timeout_ms: u64) -> bool {
+        if let Err(error) = self
+            .client
+            .subscribe(self.cfg.heartbeat_topic.clone(), 1)
+            .await
+        {
+            self.log.warning(&format!(
+                "mqtt: subscribe {}: {error}",
+                self.cfg.heartbeat_topic
+            ));
+            return false;
+        }
+        let Some(message) = self.client.next_message(timeout_ms).await else {
+            return false;
+        };
+        // The retained heartbeat is a status replay, not work: ack it either way.
+        self.client.ack(&message);
+        if message.topic != self.cfg.heartbeat_topic || !message.retained {
+            return false;
+        }
+        let Ok(value) = serde_json::from_slice::<Value>(&message.payload) else {
+            return false;
+        };
+        let Some(ts) = value.get("ts").and_then(Value::as_f64) else {
+            return false;
+        };
+        if !ts.is_finite() {
+            return false;
+        }
+        // A future timestamp is a clock skew, not a stale incumbent.
+        ledger::now_seconds() - ts < self.cfg.heartbeat_stale_s
     }
 
     pub async fn heartbeat_loop(self: Arc<Self>) {
@@ -1031,18 +1132,21 @@ impl Bridge {
         if self.shutting_down.swap(true, Ordering::SeqCst) {
             return;
         }
-        eprintln!("received signal {signal}; stopping live jobs");
+        self.log
+            .warning(&format!("received signal {signal}; stopping live jobs"));
         self.stop();
         self.terminate_live().await;
         if let Err(error) = self.sync() {
-            eprintln!("shutdown ledger sync failed: {error}");
+            self.log
+                .warning(&format!("shutdown ledger sync failed: {error}"));
         }
         if let Err(error) = self
             .client
-            .publish(HEARTBEAT_TOPIC.to_string(), Vec::new(), 1, true)
+            .publish(self.cfg.heartbeat_topic.clone(), Vec::new(), 1, true)
             .await
         {
-            eprintln!("shutdown heartbeat clear failed: {error}");
+            self.log
+                .error(&format!("shutdown heartbeat clear failed: {error}"));
         }
         self.client.close().await;
         if exit {

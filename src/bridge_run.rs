@@ -1,45 +1,105 @@
-//! The long-running MQTT v5 bridge entry point, moved out of `main.rs`.
+//! The long-running MQTT v5 bridge entry point.
 //!
-//! The real client pumps its event loop in its own task, so this module only has
-//! to build the options, subscribe, and hand the client to the [`Bridge`].
+//! The service order mirrors `bridge.run()` in the TypeScript bridge: parse the
+//! argv, read the environment, reconcile a previous life's leases, refuse to
+//! fight a fresh heartbeat, subscribe, then publish the first heartbeat and
+//! serve. The real client pumps its event loop in its own task, so this module
+//! only has to build the options, subscribe, and hand the client to [`Bridge`].
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rumqttc::v5::mqttbytes::v5::ConnectProperties;
 use rumqttc::v5::MqttOptions;
+use serde_json::json;
 
 use crate::bridge::Bridge;
 use crate::client::Client;
-use crate::config::{Config, ConfigError};
+use crate::config::{self, Config};
 use crate::ledger::Ledger;
-use crate::JOB_TOPIC;
+use crate::logging::Logger;
 use crate::{mqtt, stub};
 
-pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let cfg = Config::from_env().map_err(|error| ConfigError(format!("bridge: {error}")))?;
-    std::fs::create_dir_all(&cfg.state_dir)?;
-    let ledger = Ledger::open(&cfg.state_dir.join("ledger.db"))?;
-    let ledger = Arc::new(Mutex::new(ledger));
+/// Run `external-coder bridge` with everything after the subcommand. Returns the
+/// process exit code: 0 clean shutdown, 1 config/connect error, 2 usage, 3 a
+/// fresh heartbeat holds the topic.
+pub async fn run(argv: &[String]) -> i32 {
+    let parsed = match config::parse_bridge_argv(argv) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            eprintln!("{}", config::bridge_usage());
+            eprintln!("external-coder bridge: {error}");
+            return 2;
+        }
+    };
+    if parsed.help {
+        // Keep the subcommand spelling the deployed help contract prints, then
+        // the argparse-shaped usage the TypeScript bridge uses.
+        println!("usage: external-coder bridge");
+        println!("{}", config::bridge_usage());
+        return 0;
+    }
+    if !parsed.positionals.is_empty() {
+        eprintln!("{}", config::bridge_usage());
+        eprintln!(
+            "external-coder bridge: unrecognized arguments: {}",
+            parsed.positionals.join(" ")
+        );
+        return 2;
+    }
+    let args = parsed.args;
+
+    let port = match args.port {
+        None => None,
+        Some(value) => match u16::try_from(value) {
+            Ok(port) if port > 0 => Some(port),
+            _ => {
+                eprintln!("{}", config::bridge_usage());
+                eprintln!(
+                    "external-coder bridge: argument --port: invalid int value: '{value}'"
+                );
+                return 2;
+            }
+        },
+    };
+
+    let mut cfg = match Config::from_env_with(args.host.clone(), port) {
+        Ok(cfg) => cfg,
+        Err(error) => {
+            eprintln!("external-coder bridge: {error}");
+            return 1;
+        }
+    };
+    args.apply(&mut cfg);
+
+    let logger = match Logger::new(
+        args.log_level.as_deref().unwrap_or(""),
+        args.log_format.as_deref().unwrap_or(""),
+    ) {
+        Ok(logger) => logger,
+        Err(error) => {
+            eprintln!("{error}");
+            return 1;
+        }
+    };
+
+    if let Err(error) = std::fs::create_dir_all(&cfg.state_dir) {
+        eprintln!(
+            "external-coder bridge: {}: {error}",
+            cfg.state_dir.display()
+        );
+        return 1;
+    }
+    let ledger = match Ledger::open(&cfg.state_dir.join("ledger.db")) {
+        Ok(ledger) => Arc::new(Mutex::new(ledger)),
+        Err(error) => {
+            eprintln!("external-coder bridge: {error}");
+            return 1;
+        }
+    };
 
     if let Some(stub) = stub::from_env() {
-        let client: Arc<dyn Client> = stub.clone();
-        let bridge = Arc::new(Bridge::new(Arc::new(cfg), ledger, client));
-        // Repair reservations a previous life left behind before taking work.
-        bridge.reconcile_once().await;
-        // The signal handlers own a shutdown even before the first job arrives.
-        let _signals = bridge.clone().install_signal_handlers(true);
-        let loops = bridge.clone().spawn_background();
-        tokio::select! {
-            _ = bridge.clone().serve(Duration::from_millis(50)) => {}
-            _ = stub.wait_terminal() => {}
-        }
-        bridge.stop();
-        bridge.shutdown(libc::SIGTERM, false).await;
-        for handle in loops {
-            handle.abort();
-        }
-        return Ok(());
+        return run_stub(cfg, ledger, logger, stub).await;
     }
 
     let mut options = MqttOptions::new(
@@ -63,22 +123,124 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    let client = mqtt::connect(options);
-    client
-        .subscribe(JOB_TOPIC.to_string(), 1)
-        .await
-        .map_err(std::io::Error::other)?;
+    let job_topic = cfg.job_topic.clone();
+    let client = mqtt::connect(options, job_topic);
     let client: Arc<dyn Client> = client;
 
-    let bridge = Arc::new(Bridge::new(Arc::new(cfg), ledger, client));
+    let mut bridge = Bridge::new(Arc::new(cfg), ledger, client);
+    bridge.log = logger;
+    let bridge = Arc::new(bridge);
+
     // Repair reservations a previous life left behind before taking work.
     bridge.reconcile_once().await;
+
+    // The incumbent check must happen before the job subscription. Waiting for
+    // the old heartbeat to age out is the graceful takeover; `--force` starts
+    // over it and leaves the old worker to notice its own staleness.
+    let started = Instant::now();
+    let mut incumbent = bridge.check_incumbent(1000).await;
+    if incumbent {
+        if args.force {
+            bridge
+                .log
+                .warning("starting over a fresh heartbeat (--force)");
+        } else {
+            let budget = bridge.cfg.heartbeat_stale_s.max(0.0) + 10.0;
+            let deadline = started + Duration::from_secs_f64(budget.min(86_400.0));
+            while incumbent && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                incumbent = bridge.check_incumbent(1000).await;
+            }
+            if incumbent {
+                bridge.log.info_action("refused:heartbeat", None, &[]);
+                return 3;
+            }
+            bridge
+                .log
+                .warning("incumbent heartbeat went stale; taking over");
+        }
+    }
+
+    // The signal handlers own a shutdown even before the first job arrives.
     let _signals = bridge.clone().install_signal_handlers(true);
+    if let Err(error) = bridge
+        .client
+        .subscribe(bridge.cfg.job_topic.clone(), 1)
+        .await
+    {
+        eprintln!("external-coder bridge: {error}");
+        return 1;
+    }
+    bridge.heartbeat_once().await;
+    bridge.drain_queued().await;
     let _loops = bridge.clone().spawn_background();
-    eprintln!("pi-mqtt-bridge: subscribed to {}", JOB_TOPIC);
+    log_start(&bridge);
     bridge.clone().serve(Duration::from_secs(1)).await;
-    // The signal handler owns the exit code; if the loop stopped for another reason
-    // this still flushes the ledger and clears the retained heartbeat.
+    // The signal handler owns the exit code; if the loop stopped for another
+    // reason this still flushes the ledger and clears the retained heartbeat.
     bridge.shutdown(libc::SIGTERM, false).await;
-    Ok(())
+    0
+}
+
+/// The deterministic in-process path used by tests and the smoke run.
+async fn run_stub(
+    cfg: Config,
+    ledger: Arc<Mutex<Ledger>>,
+    logger: Logger,
+    stub: Arc<stub::StubClient>,
+) -> i32 {
+    let client: Arc<dyn Client> = stub.clone();
+    let mut bridge = Bridge::new(Arc::new(cfg), ledger, client);
+    bridge.log = logger;
+    let bridge = Arc::new(bridge);
+
+    bridge.reconcile_once().await;
+    // No incumbent check here: the stub has no broker and its first message is
+    // the job itself.
+    let _signals = bridge.clone().install_signal_handlers(true);
+    if let Err(error) = bridge
+        .client
+        .subscribe(bridge.cfg.job_topic.clone(), 1)
+        .await
+    {
+        eprintln!("external-coder bridge: {error}");
+        return 1;
+    }
+    bridge.heartbeat_once().await;
+    bridge.drain_queued().await;
+    let loops = bridge.clone().spawn_background();
+    log_start(&bridge);
+
+    tokio::select! {
+        _ = bridge.clone().serve(Duration::from_millis(50)) => {}
+        _ = stub.wait_terminal() => {}
+    }
+    bridge.stop();
+    bridge.shutdown(libc::SIGTERM, false).await;
+    for handle in loops {
+        handle.abort();
+    }
+    0
+}
+
+fn log_start(bridge: &Bridge) {
+    let cfg = bridge.cfg.as_ref();
+    bridge.log.info_action(
+        "start",
+        None,
+        &[
+            ("job_topic", json!(cfg.job_topic)),
+            ("heartbeat_topic", json!(cfg.heartbeat_topic)),
+            ("work_root", json!(cfg.work_root.to_string_lossy())),
+            ("state_dir", json!(cfg.state_dir.to_string_lossy())),
+            (
+                "log",
+                json!(format!(
+                    "{}/{}",
+                    bridge.log.level_name(),
+                    bridge.log.format_name()
+                )),
+            ),
+        ],
+    );
 }

@@ -13,6 +13,7 @@ pub mod config;
 pub mod engine;
 pub mod intake;
 pub mod ledger;
+pub mod logging;
 pub mod mqtt;
 pub mod receipt;
 pub mod run;

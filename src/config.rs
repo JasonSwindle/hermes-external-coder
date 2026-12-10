@@ -53,6 +53,11 @@ pub struct Config {
     pub pi_model: String,
     pub env_extra: BTreeMap<String, String>,
     pub sweep: bool,
+
+    /// Where jobs arrive (env `JOB_TOPIC`; the deployed lane keeps `pi/jobs`).
+    pub job_topic: String,
+    /// Where heartbeats go (env `HEARTBEAT_TOPIC`).
+    pub heartbeat_topic: String,
 }
 
 impl Config {
@@ -157,6 +162,9 @@ impl Config {
             pi_model: env("PI_MODEL").unwrap_or_default(),
             env_extra: BTreeMap::new(),
             sweep: env_flag(&env, "SWEEP", true),
+            job_topic: env("JOB_TOPIC").unwrap_or_else(|| crate::JOB_TOPIC.to_string()),
+            heartbeat_topic: env("HEARTBEAT_TOPIC")
+                .unwrap_or_else(|| crate::HEARTBEAT_TOPIC.to_string()),
         };
         validate_config(&cfg)?;
         Ok(cfg)
@@ -188,6 +196,8 @@ impl Config {
             pi_model: String::new(),
             env_extra: BTreeMap::new(),
             sweep: true,
+            job_topic: crate::JOB_TOPIC.to_string(),
+            heartbeat_topic: crate::HEARTBEAT_TOPIC.to_string(),
         }
     }
 }
@@ -419,6 +429,12 @@ pub fn parse_bridge_argv(argv: &[String]) -> Result<ParsedBridge, UsageError> {
                         let value = raw.parse::<i64>().map_err(|_| {
                             UsageError(format!("argument --{name}: invalid int value: '{raw}'"))
                         })?;
+                        // argparse accepts the integer; the bridge's port is 1..=65535.
+                        if !(1..=65535).contains(&value) {
+                            return Err(UsageError(format!(
+                                "argument --{name}: invalid int value: '{raw}'"
+                            )));
+                        }
                         parsed.args.port = Some(value);
                     }
                     "log-level" => parsed.args.log_level = Some(raw),

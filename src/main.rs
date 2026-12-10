@@ -6,7 +6,6 @@ use pi_mqtt_bridge::caller;
 use pi_mqtt_bridge::run;
 
 const DISPATCH_USAGE: &str = "usage: external-coder {bridge,req,run,status,parse} [args...]";
-const BRIDGE_USAGE: &str = "usage: external-coder bridge";
 const RUN_USAGE: &str = "usage: external-coder run";
 
 fn is_help(argument: Option<&str>) -> bool {
@@ -43,19 +42,7 @@ async fn dispatch(argv: &[String]) -> i32 {
     };
 
     match subcommand {
-        "bridge" => {
-            if is_help(argv.get(2).map(String::as_str)) {
-                println!("{}", BRIDGE_USAGE);
-                return 0;
-            }
-            match bridge_run::run().await {
-                Ok(()) => 0,
-                Err(error) => {
-                    eprintln!("pi-mqtt-bridge: {error}");
-                    1
-                }
-            }
-        }
+        "bridge" => bridge_run::run(&argv[2..]).await,
         "req" => caller::main(&argv[2..]).await,
         "run" => {
             if is_help(argv.get(2).map(String::as_str)) {
