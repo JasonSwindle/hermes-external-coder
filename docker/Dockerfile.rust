@@ -1,9 +1,15 @@
 # Build from the repository root:
 #   docker build -f docker/Dockerfile.rust -t hermes-external-coder:0.1.0 .
 #
-# The final base is Debian 12 plus a glibc dynamic loader, but no shell, Python
-# or Node. The Rust binary is static musl because the gnu build needs GLIBC_2.39,
-# which the deployed image does not provide.
+# The final base is Debian 12: it carries glibc, but no shell, Python or Node.
+# The Rust binary is static musl by choice. One self-contained file, no runtime
+# libc, nothing to match against the base and nothing to patch; it runs on any
+# base, including `scratch`.
+#
+# The constraint that survives: if the binary is ever built as gnu, the build
+# stage and the runtime base must stay on the same Debian release, because a
+# glibc-linked binary will not run against an older glibc than it was built
+# against. The musl build is what removes that constraint.
 
 # ---------------------------------------------------------------------------
 # 1. Rust binary: x86_64-unknown-linux-musl, statically linked.

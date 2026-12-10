@@ -124,7 +124,25 @@ pub async fn run(argv: &[String]) -> i32 {
     }
 
     let job_topic = cfg.job_topic.clone();
-    let client = mqtt::connect(options, job_topic);
+    let endpoint = format!("{}:{}", cfg.mqtt_host, cfg.mqtt_port);
+    let (client, connected) = mqtt::connect(options, job_topic, endpoint.clone());
+    let ready = tokio::time::timeout(Duration::from_secs(10), async {
+        connected
+            .await
+            .unwrap_or_else(|_| Err("connect task ended before reporting".to_string()))
+    })
+    .await;
+    match ready {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            logger.error(&format!("connect to {endpoint} failed: {error}"));
+            return 1;
+        }
+        Err(_) => {
+            logger.error(&format!("connect to {endpoint} timed out after 10s"));
+            return 1;
+        }
+    }
     let client: Arc<dyn Client> = client;
 
     let mut bridge = Bridge::new(Arc::new(cfg), ledger, client);

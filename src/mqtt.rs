@@ -11,6 +11,7 @@ use std::time::Duration;
 use rumqttc::v5::mqttbytes::QoS;
 use rumqttc::v5::{AsyncClient, Event, Incoming, MqttOptions};
 use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 use tokio::sync::Mutex;
 
 use crate::client::{Client, Message};
@@ -22,22 +23,53 @@ pub struct MqttClient {
 
 impl MqttClient {
     /// Convenience alias for the free [`connect`] function.
-    pub fn connect(options: MqttOptions, job_topic: String) -> Arc<Self> {
-        crate::mqtt::connect(options, job_topic)
+    pub fn connect(
+        options: MqttOptions,
+        job_topic: String,
+        endpoint: String,
+    ) -> (Arc<Self>, tokio::sync::oneshot::Receiver<Result<(), String>>) {
+        crate::mqtt::connect(options, job_topic, endpoint)
     }
 }
 
+// Musl ships its own resolver instead of glibc's NSS path. For plain A/AAAA
+// queries over UDP from `/etc/resolv.conf` that is fine, but it differs on
+// search domains, `nsswitch.conf` ordering, mDNS/NSS lookups and UDP->TCP
+// fallback. If name resolution misbehaves on musl, the exit is to replace libc
+// resolution with a pure-Rust resolver (hickory-dns), resolve once at startup,
+// and reconnect to the resolved address. That beats switching to a static glibc
+// build: static glibc still needs loadable NSS modules, so it keeps the
+// dependency and adds unpredictability instead of removing it.
+
 /// Connect and start pumping before returning. The caller subscribes afterwards.
-pub fn connect(options: MqttOptions, job_topic: String) -> Arc<MqttClient> {
+///
+/// The receiver reports the first connection attempt: `Ok(())` once the broker
+/// acknowledges, or `Err` on the first failure before a connection. A pump that
+/// has never connected does not retry; the caller decides what to do.
+pub fn connect(
+    options: MqttOptions,
+    job_topic: String,
+    endpoint: String,
+) -> (
+    Arc<MqttClient>,
+    tokio::sync::oneshot::Receiver<Result<(), String>>,
+) {
     let (client, mut eventloop) = AsyncClient::new(options, 64);
     let (tx, rx) = mpsc::unbounded_channel::<Message>();
+    let (ready_tx, ready_rx) = oneshot::channel::<Result<(), String>>();
     let pump_client = client.clone();
 
     tokio::spawn(async move {
         let mut first_connection = true;
+        let mut connected = false;
+        let mut ready_tx = Some(ready_tx);
         loop {
             match eventloop.poll().await {
                 Ok(Event::Incoming(Incoming::ConnAck(_))) => {
+                    connected = true;
+                    if let Some(sender) = ready_tx.take() {
+                        let _ = sender.send(Ok(()));
+                    }
                     // A clean start means the broker forgot the filter; the caller
                     // subscribes the first time, so only reconnects need this.
                     if !first_connection {
@@ -70,17 +102,29 @@ pub fn connect(options: MqttOptions, job_topic: String) -> Arc<MqttClient> {
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    eprintln!("mqtt: {error}; reconnecting");
+                    if !connected {
+                        // A daemon that has never connected must fail, not spin
+                        // on a name that will never resolve.
+                        eprintln!("mqtt: {endpoint}: {error}");
+                        if let Some(sender) = ready_tx.take() {
+                            let _ = sender.send(Err(error.to_string()));
+                        }
+                        break;
+                    }
+                    eprintln!("mqtt: {endpoint}: {error}; reconnecting");
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }
             }
         }
     });
 
-    Arc::new(MqttClient {
-        client,
-        inbound: Mutex::new(rx),
-    })
+    (
+        Arc::new(MqttClient {
+            client,
+            inbound: Mutex::new(rx),
+        }),
+        ready_rx,
+    )
 }
 
 fn qos(value: u8) -> QoS {
