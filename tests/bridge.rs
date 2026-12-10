@@ -10,17 +10,20 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use pi_mqtt_bridge::bridge::Bridge;
+use pi_mqtt_bridge::bridge::{Bridge, Live};
 use pi_mqtt_bridge::client::Client;
 use pi_mqtt_bridge::config::Config;
-use pi_mqtt_bridge::ledger::{JobRow, Ledger};
+use pi_mqtt_bridge::ledger::{now_seconds, JobRow, Ledger};
 use pi_mqtt_bridge::stub::StubClient;
+use pi_mqtt_bridge::supervisor;
+use pi_mqtt_bridge::HEARTBEAT_TOPIC;
 use serde_json::{json, Value};
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -79,6 +82,10 @@ impl Drop for TempRoot {
 }
 
 fn config(root: &TempRoot, pi_run: &Path) -> Config {
+    config_with(root, pi_run, &[])
+}
+
+fn config_with(root: &TempRoot, pi_run: &Path, overrides: &[(&str, &str)]) -> Config {
     let mut env = BTreeMap::new();
     env.insert("MQTT_HOST".to_string(), "127.0.0.1".to_string());
     env.insert("MQTT_PORT".to_string(), "1883".to_string());
@@ -96,6 +103,9 @@ fn config(root: &TempRoot, pi_run: &Path) -> Config {
     );
     env.insert("ALLOWED_TOOLS".to_string(), "read,bash".to_string());
     env.insert("DAILY_BUDGET_USD".to_string(), "20".to_string());
+    for (name, value) in overrides {
+        env.insert((*name).to_string(), (*value).to_string());
+    }
     Config::from_lookup(None, None, |name| env.get(name).cloned()).expect("test config")
 }
 
@@ -596,3 +606,999 @@ async fn bridge_binary_stub_smoke_ends_with_one_terminal_receipt() {
         "an ack must precede the terminal publish: {events:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Supervision, leases, budget and signals
+// ---------------------------------------------------------------------------
+
+fn job_payload_with(job_id: &str, task: &str, timeout_s: u64, max_cost_usd: f64) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "v": 1,
+        "job_id": job_id,
+        "project": "proj",
+        "task": task,
+        "timeout_s": timeout_s,
+        "max_cost_usd": max_cost_usd,
+        "tools": "read",
+    }))
+    .expect("serialise job")
+}
+
+fn job_document(job_id: &str, task: &str, timeout_s: u64, max_cost_usd: f64) -> Value {
+    json!({
+        "v": 1,
+        "job_id": job_id,
+        "project": "proj",
+        "task": task,
+        "tools": "read",
+        "timeout_s": timeout_s,
+        "max_cost_usd": max_cost_usd,
+        "task_path": "",
+    })
+}
+
+/// Insert a queued row and claim it repeatedly until it is running with `attempts`.
+fn seed_running(ledger: &Ledger, job: &Value, workdir: &str, now: f64, attempts: i64) {
+    let job_id = job["job_id"].as_str().expect("job id");
+    ledger
+        .insert_queued(job_id, job, workdir, Some(now - 200.0))
+        .expect("insert queued");
+    for index in 0..attempts.max(1) {
+        if index > 0 {
+            ledger.requeue(job_id).expect("requeue seed row");
+        }
+        let _ = ledger
+            .claim(job_id, now - 1.0, Some(now), None)
+            .expect("claim seed row");
+    }
+}
+
+fn row_receipt(row: &JobRow) -> Value {
+    let text = row.receipt.as_deref().expect("row has a receipt");
+    serde_json::from_str(text).expect("receipt is JSON")
+}
+
+fn termination_kinds(bridge: &Bridge) -> Vec<String> {
+    bridge
+        .terminations
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .map(|termination| termination.kind.clone())
+        .collect()
+}
+
+fn heartbeat_publishes(stub: &StubClient) -> Vec<Value> {
+    stub.events()
+        .into_iter()
+        .filter(|event| {
+            event["kind"] == "publish" && event["topic"].as_str() == Some(HEARTBEAT_TOPIC)
+        })
+        .collect()
+}
+
+// Bullet 2: `sweep` refuses a pid-1 root unless this process is the container init.
+#[tokio::test]
+async fn sweep_refuses_a_pid1_root_unless_this_is_pid1() {
+    let root = TempRoot::new("sweep-pid1");
+    root.make_dir("work/proj");
+    root.make_dir("state");
+    let pi_run = root.script("pi-run.sh", "exit 0");
+    let cfg = config(&root, &pi_run);
+    let ledger = Arc::new(Mutex::new(Ledger::open_in_memory().expect("ledger")));
+    let stub = StubClient::from_job(job_payload(&unique_job_id()));
+    let bridge = bridge(cfg, ledger, &stub);
+
+    if std::process::id() != 1 {
+        let victims = bridge.sweep(1);
+        assert!(victims.is_empty(), "a pid-1 root must be refused: {victims:?}");
+        assert!(
+            supervisor::pid_alive(std::process::id() as i32),
+            "the refused walk must not kill this process"
+        );
+    }
+}
+
+// Bullet 2: an orphan under the root is SIGKILLed.
+#[tokio::test]
+async fn sweep_reaps_a_live_descendant() {
+    let root = TempRoot::new("sweep-reap");
+    root.make_dir("work/proj");
+    root.make_dir("state");
+    let pi_run = root.script("pi-run.sh", "exit 0");
+    let cfg = config(&root, &pi_run);
+    let ledger = Arc::new(Mutex::new(Ledger::open_in_memory().expect("ledger")));
+    let stub = StubClient::from_job(job_payload(&unique_job_id()));
+    let bridge = bridge(cfg, ledger, &stub);
+
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .process_group(0)
+        .spawn()
+        .expect("spawn orphan");
+    let orphan = child.id() as i32;
+    bridge.set_sweep_filter(move |pid| pid == orphan);
+    let victims = bridge.sweep(std::process::id() as i32);
+    assert!(
+        victims.contains(&orphan),
+        "the orphan must be a victim: {victims:?}"
+    );
+    wait_for(|| !supervisor::pid_alive(orphan), "the orphan to die").await;
+    let _ = child.wait();
+    let _ = child.kill();
+}
+
+// Bullet 2: a worker in its own session is shielded by its live wrapper.
+#[tokio::test]
+async fn sweep_spares_a_live_jobs_own_session_worker() {
+    let root = TempRoot::new("sweep-session");
+    root.make_dir("work/proj");
+    root.make_dir("state");
+    let pidfile = root.join("worker.pid");
+    let pi_run = root.script("pi-run.sh", "exit 0");
+    let cfg = config(&root, &pi_run);
+    let ledger = Arc::new(Mutex::new(Ledger::open_in_memory().expect("ledger")));
+    let stub = StubClient::from_job(job_payload(&unique_job_id()));
+    let bridge = bridge(cfg, ledger, &stub);
+
+    let mut wrapper = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "setsid sleep 60 & echo $! > {}; wait",
+            pidfile.display()
+        ))
+        .process_group(0)
+        .spawn()
+        .expect("spawn own-session wrapper");
+    let wrapper_pid = wrapper.id() as i32;
+    wait_for(
+        || {
+            fs::read_to_string(&pidfile)
+                .map(|text| !text.trim().is_empty())
+                .unwrap_or(false)
+        },
+        "the own-session worker pid",
+    )
+    .await;
+    let worker: i32 = fs::read_to_string(&pidfile)
+        .expect("worker pid file")
+        .trim()
+        .parse()
+        .expect("worker pid");
+    wait_for(
+        || supervisor::pgid_of(worker) != supervisor::pgid_of(wrapper_pid),
+        "the worker to enter its own session",
+    )
+    .await;
+    assert_ne!(
+        supervisor::pgid_of(worker),
+        supervisor::pgid_of(wrapper_pid),
+        "the fixture must put the worker in a group the wrapper does not name"
+    );
+
+    bridge.live.lock().unwrap().insert(
+        "live-job".to_string(),
+        Live {
+            pid: wrapper_pid,
+            pgid: supervisor::pgid_of(wrapper_pid),
+            start_time: supervisor::process_start_time(wrapper_pid),
+        },
+    );
+    bridge.set_sweep_filter(move |pid| pid == worker);
+    let victims = bridge.sweep(std::process::id() as i32);
+    assert!(
+        victims.is_empty(),
+        "the sweep killed a live job's own-session worker: {victims:?}"
+    );
+    assert!(supervisor::pid_alive(worker), "the worker must survive");
+
+    supervisor::signal_group(supervisor::pgid_of(worker), libc::SIGKILL);
+    supervisor::signal_pid(wrapper_pid, libc::SIGKILL);
+    let _ = wrapper.wait();
+    let _ = wrapper.kill();
+}
+
+// Bullet 2: the stale-lock sweep uses age against the job's own limit.
+#[tokio::test]
+async fn stale_lock_is_swept_and_fresh_is_kept() {
+    let root = TempRoot::new("stale-lock");
+    let project = root.make_dir("work/proj");
+    let lock = project.join(".pi-run.lock");
+    fs::create_dir(&lock).expect("create lock");
+    let old = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_secs() as i64
+        - 5000;
+    let status = std::process::Command::new("touch")
+        .arg("-d")
+        .arg(format!("@{old}"))
+        .arg(&lock)
+        .status()
+        .expect("touch lock");
+    assert!(status.success());
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_secs_f64();
+    supervisor::sweep_stale_lock(&project, 900, 900.0, now);
+    assert!(!lock.exists(), "an abandoned lock must be removed");
+
+    fs::create_dir(&lock).expect("create fresh lock");
+    supervisor::sweep_stale_lock(&project, 900, 900.0, now);
+    assert!(lock.exists(), "a fresh lock must be left alone");
+}
+
+// Bullet 3: a deadline signals the group and records the victims.
+#[tokio::test]
+async fn timeout_kill_signals_the_group_and_records_victims() {
+    let root = TempRoot::new("timeout-kill");
+    root.make_dir("work/proj");
+    root.make_dir("state");
+    let pi_run = root.script(
+        "pi-run.sh",
+        r#"
+mkdir -p logs
+trap 'printf "{\"exit\":143,\"cost\":0,\"usage\":{\"input\":1,\"output\":2}}\n" > "logs/pi-t-$$.run.json"; exit 143' TERM
+printf '{"cost":0,"usage":{"input":1,"output":2}}\n' > "logs/pi-t-$$.status.json"
+sleep 60 &
+echo $! > logs/child.pid
+( sleep 60 & echo $! > logs/orphan.pid )
+wait
+exit 0
+"#,
+    );
+    let cfg = config_with(&root, &pi_run, &[("KILL_MARGIN_S", "0.2")]);
+    let ledger = Arc::new(Mutex::new(Ledger::open_in_memory().expect("ledger")));
+    let job_id = unique_job_id();
+    let stub = StubClient::from_job(job_payload_with(&job_id, "do it", 1, 0.1));
+    let bridge = bridge(cfg, Arc::clone(&ledger), &stub);
+    let server = serve(&bridge);
+
+    let logs = root.join("work/proj/logs");
+    wait_for(
+        || {
+            fs::read_to_string(logs.join("child.pid"))
+                .map(|text| !text.trim().is_empty())
+                .unwrap_or(false)
+        },
+        "the timeout stub to write its status and child pid",
+    )
+    .await;
+    let engine = bridge.live_pid(&job_id).expect("registered engine pid");
+    let group = supervisor::pgid_of(engine);
+    assert!(supervisor::group_alive(group), "the engine group is live");
+    let grandchild: i32 = fs::read_to_string(logs.join("child.pid"))
+        .expect("child pid file")
+        .trim()
+        .parse()
+        .expect("grandchild pid");
+
+    assert!(stub.wait_terminal_for(WAIT).await, "terminal receipt");
+    let row = with_ledger(&ledger, |ledger| ledger.get(&job_id).expect("read row"))
+        .expect("terminal row");
+    let receipt = row_receipt(&row);
+    assert_eq!(receipt["state"], "error");
+    assert_eq!(receipt["reason"], "timeout_killed");
+    assert!(
+        termination_kinds(&bridge).iter().any(|kind| kind.as_str() == "timeout_killed"),
+        "the termination must be recorded"
+    );
+    let recorded_victims: Vec<i32> = bridge
+        .terminations
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .flat_map(|termination| termination.victims.clone())
+        .collect();
+    assert!(
+        recorded_victims.contains(&grandchild),
+        "the grandchild must be recorded as a victim: {recorded_victims:?}"
+    );
+    let orphan: i32 = fs::read_to_string(logs.join("orphan.pid"))
+        .expect("orphan pid file")
+        .trim()
+        .parse()
+        .expect("orphan pid");
+    assert!(
+        !recorded_victims.contains(&orphan),
+        "the reparented orphan must not be collected as a descendant: {recorded_victims:?}"
+    );
+    wait_for(|| !supervisor::group_alive(group), "the engine group to die").await;
+    wait_for(|| !supervisor::pid_alive(orphan), "the orphan to die").await;
+    wait_for(
+        || !supervisor::pid_alive(grandchild),
+        "the grandchild to die",
+    )
+    .await;
+    server.abort();
+}
+
+// Bullet 3: a wrapper that ignores TERM still hits the deadline, not a hang.
+#[tokio::test]
+async fn never_settling_stub_hits_deadline_not_a_hang() {
+    let root = TempRoot::new("never");
+    root.make_dir("work/proj");
+    root.make_dir("state");
+    let pi_run = root.script(
+        "pi-run.sh",
+        "trap '' TERM\nwhile true; do sleep 1; done",
+    );
+    let cfg = config_with(&root, &pi_run, &[("KILL_MARGIN_S", "0.2")]);
+    let ledger = Arc::new(Mutex::new(Ledger::open_in_memory().expect("ledger")));
+    let job_id = unique_job_id();
+    let stub = StubClient::from_job(job_payload_with(&job_id, "do it", 1, 0.1));
+    let bridge = bridge(cfg, Arc::clone(&ledger), &stub);
+    let server = serve(&bridge);
+    let started = Instant::now();
+
+    assert!(stub.wait_terminal_for(WAIT).await, "terminal receipt");
+    let elapsed = started.elapsed().as_secs_f64();
+    assert!(elapsed < 5.0, "the deadline wedged for {elapsed:.2}s");
+    let row = with_ledger(&ledger, |ledger| ledger.get(&job_id).expect("read row"))
+        .expect("terminal row");
+    assert_eq!(row_receipt(&row)["reason"], "timeout_killed");
+    server.abort();
+}
+
+// Bullet 3: the cap kill books the run record's real cost, not the reservation.
+#[tokio::test]
+async fn cap_kill_books_the_real_cost() {
+    let root = TempRoot::new("cap-kill");
+    root.make_dir("work/proj");
+    root.make_dir("state");
+    let pi_run = root.script(
+        "pi-run.sh",
+        r#"
+mkdir -p logs
+trap 'printf "{\"exit\":143,\"cost\":1.7,\"usage\":{\"input\":10,\"output\":5}}\n" > "logs/pi-c-$$.run.json"; exit 143' TERM
+printf '{"cost":1.5,"usage":{"input":10,"output":5}}\n' > "logs/pi-c-$$.status.json"
+sleep 60 &
+wait
+"#,
+    );
+    let cfg = config_with(&root, &pi_run, &[("KILL_MARGIN_S", "0.2")]);
+    let ledger = Arc::new(Mutex::new(Ledger::open_in_memory().expect("ledger")));
+    let job_id = unique_job_id();
+    let stub = StubClient::from_job(job_payload_with(&job_id, "do it", 30, 1.0));
+    let bridge = bridge(cfg, Arc::clone(&ledger), &stub);
+    let server = serve(&bridge);
+
+    assert!(stub.wait_terminal_for(WAIT).await, "terminal receipt");
+    let row = with_ledger(&ledger, |ledger| ledger.get(&job_id).expect("read row"))
+        .expect("terminal row");
+    let receipt = row_receipt(&row);
+    assert_eq!(receipt["state"], "error");
+    assert_eq!(receipt["reason"], "cap_killed");
+    let receipt_cost = receipt["cost_usd"].as_f64().expect("receipt cost");
+    assert!((receipt_cost - 1.7).abs() < 1e-9);
+    let spend = with_ledger(&ledger, |ledger| {
+        ledger.spend_today(None).expect("spend")
+    });
+    assert!((spend.spent_usd - 1.7).abs() < 1e-9, "{spend:?}");
+    assert_eq!(spend.reserved_usd, 0.0);
+    assert!(termination_kinds(&bridge).iter().any(|kind| kind.as_str() == "cap_killed"));
+    server.abort();
+}
+
+// Bullet 5: a file-less exit is terminal on the process exit and releases the hold.
+#[tokio::test]
+async fn missing_run_record_releases_the_budget_hold() {
+    let root = TempRoot::new("missing-record");
+    root.make_dir("work/proj");
+    root.make_dir("state");
+    let pi_run = root.script("pi-run.sh", "exit 4");
+    let cfg = config_with(&root, &pi_run, &[("KILL_MARGIN_S", "0.05")]);
+    let ledger = Arc::new(Mutex::new(Ledger::open_in_memory().expect("ledger")));
+    let job_id = unique_job_id();
+    let stub = StubClient::from_job(job_payload_with(&job_id, "do it", 3, 5.0));
+    let bridge = bridge(cfg, Arc::clone(&ledger), &stub);
+    let server = serve(&bridge);
+    let started = Instant::now();
+
+    assert!(stub.wait_terminal_for(WAIT).await, "terminal receipt");
+    let elapsed = started.elapsed().as_secs_f64();
+    assert!(elapsed < 1.5, "the file-less exit wedged for {elapsed:.2}s");
+
+    let row = with_ledger(&ledger, |ledger| ledger.get(&job_id).expect("read row"))
+        .expect("terminal row");
+    let receipt = row_receipt(&row);
+    assert_eq!(receipt["state"], "error");
+    assert_eq!(receipt["reason"], "pi_exit");
+    assert_eq!(receipt["exit"].as_i64(), Some(4));
+    assert!(row.finished_at.is_some());
+    let spend = with_ledger(&ledger, |ledger| {
+        ledger.spend_today(None).expect("spend")
+    });
+    assert_eq!(spend.reserved_usd, 0.0);
+    assert_eq!(spend.spent_usd, 0.0);
+    server.abort();
+}
+
+// Bullet 5: real cost from the first job refuses the second.
+#[tokio::test]
+async fn daily_budget_refuses_a_second_job() {
+    let root = TempRoot::new("budget-second");
+    root.make_dir("work/proj");
+    root.make_dir("state");
+    let pi_run = root.script(
+        "pi-run.sh",
+        r#"
+mkdir -p logs
+printf '{"cost":0.8,"usage":{"input":3,"output":4}}\n' > "logs/pi-b-$$.status.json"
+printf '{"exit":0,"cost":0.8,"usage":{"input":3,"output":4},"seconds":0.01}\n' > "logs/pi-b-$$.run.json"
+exit 0
+"#,
+    );
+    let cfg = config_with(&root, &pi_run, &[("DAILY_BUDGET_USD", "1")]);
+    let ledger = Arc::new(Mutex::new(Ledger::open_in_memory().expect("ledger")));
+    let first = unique_job_id();
+    let second = unique_job_id();
+    let stub = StubClient::from_job(job_payload_with(&first, "do it", 30, 1.0));
+    let bridge = bridge(cfg, Arc::clone(&ledger), &stub);
+    let server = serve(&bridge);
+
+    assert!(stub.wait_terminal_for(WAIT).await, "first terminal receipt");
+    stub.push_message(job_payload_with(&second, "do it", 30, 1.0));
+    wait_for(
+        || {
+            with_ledger(&ledger, |ledger| {
+                ledger
+                    .get(&second)
+                    .expect("read second row")
+                    .map(|row| row.state == "error")
+                    .unwrap_or(false)
+            })
+        },
+        "the second job to be refused",
+    )
+    .await;
+
+    let row = with_ledger(&ledger, |ledger| ledger.get(&second).expect("read second row"))
+        .expect("second row");
+    assert_eq!(row.reason.as_deref(), Some("budget_refused"));
+    assert_eq!(row_receipt(&row)["reason"], "budget_refused");
+    assert_eq!(bridge.spawn_count(), 1);
+    let spend = with_ledger(&ledger, |ledger| {
+        ledger.spend_today(None).expect("spend")
+    });
+    assert!((spend.spent_usd - 0.8).abs() < 1e-9, "{spend:?}");
+    assert_eq!(spend.reserved_usd, 0.0);
+    server.abort();
+}
+
+// Bullet 5: a concurrent job reserves against the one already running.
+#[tokio::test]
+async fn two_concurrent_jobs_reserve_against_each_other() {
+    let root = TempRoot::new("budget-concurrent");
+    root.make_dir("work/proj");
+    root.make_dir("state");
+    let pi_run = root.script("pi-run.sh", "sleep 0.5\nexit 0");
+    let cfg = config_with(&root, &pi_run, &[("DAILY_BUDGET_USD", "1")]);
+    let ledger = Arc::new(Mutex::new(Ledger::open_in_memory().expect("ledger")));
+    let first = unique_job_id();
+    let second = unique_job_id();
+    let stub = StubClient::from_job(job_payload_with(&first, "do it", 30, 0.75));
+    let bridge = bridge(cfg, Arc::clone(&ledger), &stub);
+    let server = serve(&bridge);
+
+    wait_for(|| bridge.live_pid(&first).is_some(), "the first job to run").await;
+    stub.push_message(job_payload_with(&second, "do it", 30, 0.75));
+    wait_for(
+        || {
+            with_ledger(&ledger, |ledger| {
+                ledger
+                    .get(&second)
+                    .expect("read second row")
+                    .map(|row| row.state == "error")
+                    .unwrap_or(false)
+            })
+        },
+        "the second job to be refused",
+    )
+    .await;
+
+    let row = with_ledger(&ledger, |ledger| ledger.get(&second).expect("read second row"))
+        .expect("second row");
+    let receipt = row_receipt(&row);
+    assert_eq!(receipt["reason"], "budget_refused");
+    assert!(
+        receipt["message"].as_str().unwrap_or("").contains("0.25"),
+        "the refusal names the remaining budget: {receipt}"
+    );
+    assert_eq!(bridge.spawn_count(), 1);
+    wait_for(
+        || {
+            with_ledger(&ledger, |ledger| {
+                ledger
+                    .get(&first)
+                    .expect("read first row")
+                    .map(|row| row.state == "ok")
+                    .unwrap_or(false)
+            })
+        },
+        "the first job to finish ok",
+    )
+    .await;
+    server.abort();
+}
+
+// Bullet 4: an expired lease requeues and the retry runs.
+#[tokio::test]
+async fn lease_expiry_requeues_then_runs() {
+    let root = TempRoot::new("lease-requeue");
+    root.make_dir("work/proj");
+    root.make_dir("state");
+    let pi_run = root.script("pi-run.sh", "exit 0");
+    let cfg = config(&root, &pi_run);
+    let ledger = Arc::new(Mutex::new(Ledger::open_in_memory().expect("ledger")));
+    let stub = StubClient::deliver_retained(job_payload(&unique_job_id()));
+    let bridge = bridge(cfg, Arc::clone(&ledger), &stub);
+    let server = serve(&bridge);
+
+    let job_id = unique_job_id();
+    let job = job_document(&job_id, "do it", 30, 0.1);
+    let workdir = root.join("work/proj").to_string_lossy().into_owned();
+    with_ledger(&ledger, |ledger| {
+        seed_running(ledger, &job, &workdir, now_seconds(), 1)
+    });
+
+    let changed = bridge.reconcile_once().await;
+    assert!(changed.contains(&job_id), "the expired row changed: {changed:?}");
+    let row = with_ledger(&ledger, |ledger| ledger.get(&job_id).expect("read row"))
+        .expect("row");
+    assert_eq!(row.state, "queued");
+
+    bridge.drain_queued().await;
+    assert!(stub.wait_terminal_for(WAIT).await, "retry terminal receipt");
+    let row = with_ledger(&ledger, |ledger| ledger.get(&job_id).expect("read row"))
+        .expect("row");
+    assert_eq!(row.state, "ok");
+    assert_eq!(row.attempts, 2, "the retry claim increments attempts");
+    assert_eq!(bridge.spawn_count(), 1);
+    server.abort();
+}
+
+// Bullet 4: an expired lease at max attempts goes dead and releases the hold.
+#[tokio::test]
+async fn lease_expiry_at_max_attempts_is_dead() {
+    let root = TempRoot::new("lease-dead");
+    root.make_dir("work/proj");
+    root.make_dir("state");
+    let pi_run = root.script("pi-run.sh", "exit 0");
+    let cfg = config_with(&root, &pi_run, &[("MAX_ATTEMPTS", "3")]);
+    let ledger = Arc::new(Mutex::new(Ledger::open_in_memory().expect("ledger")));
+    let stub = StubClient::deliver_retained(job_payload(&unique_job_id()));
+    let bridge = bridge(cfg, Arc::clone(&ledger), &stub);
+    let server = serve(&bridge);
+
+    let job_id = unique_job_id();
+    let job = job_document(&job_id, "do it", 30, 0.1);
+    let workdir = root.join("work/proj").to_string_lossy().into_owned();
+    with_ledger(&ledger, |ledger| {
+        seed_running(ledger, &job, &workdir, now_seconds(), 3)
+    });
+
+    bridge.reconcile_once().await;
+    let row = with_ledger(&ledger, |ledger| ledger.get(&job_id).expect("read row"))
+        .expect("row");
+    assert_eq!(row.state, "dead");
+    assert_eq!(row.reason.as_deref(), Some("abandoned"));
+    let receipt = row_receipt(&row);
+    assert_eq!(receipt["state"], "error");
+    assert_eq!(receipt["reason"], "abandoned");
+    assert_eq!(bridge.spawn_count(), 0);
+    let spend = with_ledger(&ledger, |ledger| {
+        ledger.spend_today(None).expect("spend")
+    });
+    assert_eq!(spend.reserved_usd, 0.0, "the dead branch released its hold");
+    server.abort();
+}
+
+// Bullet 4: a live engine keeps its lease even after the lease timestamp passes.
+#[tokio::test]
+async fn a_running_row_with_a_live_engine_keeps_its_lease() {
+    let root = TempRoot::new("lease-live");
+    root.make_dir("work/proj");
+    root.make_dir("state");
+    let pi_run = root.script("pi-run.sh", "exit 0");
+    let cfg = config(&root, &pi_run);
+    let ledger = Arc::new(Mutex::new(Ledger::open_in_memory().expect("ledger")));
+    let stub = StubClient::deliver_retained(job_payload(&unique_job_id()));
+    let bridge = bridge(cfg, Arc::clone(&ledger), &stub);
+
+    let now = now_seconds();
+    let workdir = root.join("work/proj").to_string_lossy().into_owned();
+    let live_id = unique_job_id();
+    let live = job_document(&live_id, "do it", 30, 1.0);
+    let stale_id = unique_job_id();
+    let stale = job_document(&stale_id, "do it", 30, 1.0);
+    let process = std::process::id() as i32;
+    with_ledger(&ledger, |ledger| {
+        seed_running(ledger, &live, &workdir, now, 1);
+        ledger
+            .set_process(
+                &live_id,
+                i64::from(process),
+                supervisor::process_start_time(process),
+                Some(i64::from(supervisor::pgid_of(process))),
+            )
+            .expect("record engine identity");
+        seed_running(ledger, &stale, &workdir, now, 1);
+        ledger.set_pid(&stale_id, 4_000_001).expect("record stale pid");
+    });
+
+    let changed = bridge.reconcile_once().await;
+    assert!(!changed.contains(&live_id), "the live row must not change");
+    assert!(changed.contains(&stale_id), "the stale row must change");
+    assert_eq!(
+        with_ledger(&ledger, |ledger| ledger.get(&live_id).expect("read live"))
+            .expect("live row")
+            .state,
+        "running"
+    );
+    assert_eq!(
+        with_ledger(&ledger, |ledger| ledger.get(&stale_id).expect("read stale"))
+            .expect("stale row")
+            .state,
+        "queued"
+    );
+}
+
+// Bullet 4: a reused pid is not proof of ownership; the real engine is kept.
+#[tokio::test]
+async fn an_expired_row_held_by_a_foreign_pid_is_requeued() {
+    let root = TempRoot::new("lease-foreign");
+    root.make_dir("work/proj");
+    root.make_dir("state");
+    let pi_run = root.script("pi-run.sh", "exit 0");
+    let cfg = config(&root, &pi_run);
+    let ledger = Arc::new(Mutex::new(Ledger::open_in_memory().expect("ledger")));
+    let stub = StubClient::deliver_retained(job_payload(&unique_job_id()));
+    let bridge = bridge(cfg, Arc::clone(&ledger), &stub);
+    let server = serve(&bridge);
+
+    let mut engine_child = std::process::Command::new("sleep")
+        .arg("60")
+        .process_group(0)
+        .spawn()
+        .expect("spawn engine");
+    let engine_pid = engine_child.id() as i32;
+    let now = now_seconds();
+    let workdir = root.join("work/proj").to_string_lossy().into_owned();
+
+    let foreign_id = unique_job_id();
+    let foreign = job_document(&foreign_id, "do it", 30, 1.0);
+    let engine_id = unique_job_id();
+    let engine = job_document(&engine_id, "do it", 30, 1.0);
+    with_ledger(&ledger, |ledger| {
+        seed_running(ledger, &foreign, &workdir, now, 1);
+        ledger
+            .set_pid(&foreign_id, i64::from(std::process::id() as i32))
+            .expect("record foreign pid");
+        seed_running(ledger, &engine, &workdir, now, 1);
+        ledger
+            .set_process(
+                &engine_id,
+                i64::from(engine_pid),
+                supervisor::process_start_time(engine_pid),
+                Some(i64::from(supervisor::pgid_of(engine_pid))),
+            )
+            .expect("record engine identity");
+    });
+
+    let changed = bridge.reconcile_once().await;
+    assert!(changed.contains(&foreign_id), "the foreign pid must not hold its row");
+    assert!(!changed.contains(&engine_id), "the real engine keeps its lease");
+    assert_eq!(
+        with_ledger(&ledger, |ledger| ledger.get(&foreign_id).expect("read foreign"))
+            .expect("foreign row")
+            .state,
+        "queued"
+    );
+    assert_eq!(
+        with_ledger(&ledger, |ledger| ledger.get(&engine_id).expect("read engine"))
+            .expect("engine row")
+            .state,
+        "running"
+    );
+
+    let attempts_before = with_ledger(&ledger, |ledger| {
+        ledger.get(&foreign_id).expect("read foreign").expect("row").attempts
+    });
+    bridge.drain_queued().await;
+    wait_for(
+        || {
+            with_ledger(&ledger, |ledger| {
+                ledger
+                    .get(&foreign_id)
+                    .expect("read foreign")
+                    .map(|row| row.state == "ok")
+                    .unwrap_or(false)
+            })
+        },
+        "the requeued foreign row to finish",
+    )
+    .await;
+    let row = with_ledger(&ledger, |ledger| ledger.get(&foreign_id).expect("read foreign"))
+        .expect("row");
+    assert_eq!(row.attempts, attempts_before + 1);
+    assert_eq!(
+        with_ledger(&ledger, |ledger| ledger.get(&engine_id).expect("read engine"))
+            .expect("engine row")
+            .state,
+        "running"
+    );
+
+    supervisor::signal_group(supervisor::pgid_of(engine_pid), libc::SIGKILL);
+    let _ = engine_child.wait();
+    let _ = engine_child.kill();
+    server.abort();
+}
+
+// Bullet 5: a crash leaves no ownerless hold and releases the stale row's hold.
+#[tokio::test]
+async fn crash_recovery_rebuilds_reserved_from_live_running_rows_only() {
+    let root = TempRoot::new("crash-budget");
+    root.make_dir("work/proj");
+    root.make_dir("state");
+    let pi_run = root.script("pi-run.sh", "exit 0");
+    let cfg = config(&root, &pi_run);
+    let ledger = Arc::new(Mutex::new(Ledger::open_in_memory().expect("ledger")));
+    let stub = StubClient::deliver_retained(job_payload(&unique_job_id()));
+    let bridge = bridge(cfg, Arc::clone(&ledger), &stub);
+
+    let now = now_seconds();
+    let workdir = root.join("work/proj").to_string_lossy().into_owned();
+    let process = std::process::id() as i32;
+    let live_id = unique_job_id();
+    let live = job_document(&live_id, "do it", 30, 1.5);
+    let stale_id = unique_job_id();
+    let stale = job_document(&stale_id, "do it", 30, 2.0);
+
+    with_ledger(&ledger, |ledger| {
+        // A crash between reserve and claim left this ownerless hold behind.
+        ledger.reserve(3.0, 20.0, Some(now)).expect("ownerless hold");
+        seed_running(ledger, &live, &workdir, now, 1);
+        ledger
+            .set_process(
+                &live_id,
+                i64::from(process),
+                supervisor::process_start_time(process),
+                Some(i64::from(supervisor::pgid_of(process))),
+            )
+            .expect("record live engine");
+        seed_running(ledger, &stale, &workdir, now, 1);
+        ledger.set_pid(&stale_id, 4_000_001).expect("record stale pid");
+    });
+
+    bridge.reconcile_once().await;
+    let spend = with_ledger(&ledger, |ledger| {
+        ledger.spend_today(None).expect("spend")
+    });
+    assert!(
+        (spend.reserved_usd - 1.5).abs() < 1e-9,
+        "reserved must be the live running hold only: {spend:?}"
+    );
+    assert_eq!(
+        with_ledger(&ledger, |ledger| ledger.get(&stale_id).expect("read stale"))
+            .expect("stale row")
+            .state,
+        "queued"
+    );
+    assert_eq!(
+        with_ledger(&ledger, |ledger| ledger.get(&live_id).expect("read live"))
+            .expect("live row")
+            .state,
+        "running"
+    );
+}
+
+// Bullet 1: a sibling's sweep must not kill a wrapper registered at its fork.
+#[tokio::test]
+async fn spawn_registration_at_fork_survives_a_sibling_sweep() {
+    let root = TempRoot::new("spawn-register");
+    root.make_dir("work/proj");
+    root.make_dir("state");
+    let pi_run = root.script(
+        "pi-run.sh",
+        r#"
+mkdir -p logs
+TASK=$(cat "$3")
+case "$TASK" in
+  *slow*)
+    printf '{"cost":0}\n' > "logs/pi-s-$$.status.json"
+    sleep 2
+    printf '{"exit":0,"cost":0}\n' > "logs/pi-s-$$.run.json"
+    exit 0
+    ;;
+  *fast*)
+    sleep 0.1
+    exit 9
+    ;;
+esac
+exit 0
+"#,
+    );
+    let cfg = config_with(&root, &pi_run, &[("KILL_MARGIN_S", "0.2")]);
+    let ledger = Arc::new(Mutex::new(Ledger::open_in_memory().expect("ledger")));
+    let slow_id = unique_job_id();
+    let fast_id = unique_job_id();
+    let stub = StubClient::from_job(job_payload_with(&slow_id, "slow work", 5, 0.1));
+    let bridge = bridge(cfg, Arc::clone(&ledger), &stub);
+    let script = pi_run.to_string_lossy().into_owned();
+    bridge.set_sweep_root(std::process::id() as i32);
+    bridge.set_sweep_filter(move |pid| supervisor::cmdline(pid).contains(&script));
+    bridge.set_spawn_park("slow", Duration::from_millis(700));
+    let server = serve(&bridge);
+
+    let logs = root.join("work/proj/logs");
+    wait_for(
+        || {
+            fs::read_dir(&logs)
+                .map(|it| {
+                    it.flatten()
+                        .any(|e| e.file_name().to_string_lossy().ends_with(".status.json"))
+                })
+                .unwrap_or(false)
+        },
+        "the slow wrapper to write its status",
+    )
+    .await;
+    // Diagnostic only: the trigger above is behavioural, not a registry check.
+    let _ = bridge.live_pid(&slow_id);
+    stub.push_message(job_payload_with(&fast_id, "fast work", 5, 0.1));
+
+    wait_for(
+        || {
+            with_ledger(&ledger, |ledger| {
+                let slow = ledger.get(&slow_id).expect("read slow").map(|row| row.state);
+                let fast = ledger.get(&fast_id).expect("read fast").map(|row| row.state);
+                slow.as_deref() == Some("ok") && fast.as_deref() == Some("error")
+            })
+        },
+        "both jobs to finish",
+    )
+    .await;
+
+    let slow = with_ledger(&ledger, |ledger| ledger.get(&slow_id).expect("read slow"))
+        .expect("slow row");
+    let slow_receipt = row_receipt(&slow);
+    assert_eq!(slow_receipt["state"], "ok", "{slow_receipt}");
+    assert_eq!(slow_receipt["reason"], Value::Null);
+    assert_eq!(
+        slow_receipt["exit"].as_i64(),
+        Some(0),
+        "the slow job keeps its own exit"
+    );
+    let fast = with_ledger(&ledger, |ledger| ledger.get(&fast_id).expect("read fast"))
+        .expect("fast row");
+    let fast_receipt = row_receipt(&fast);
+    assert_eq!(fast_receipt["reason"], "pi_exit");
+    assert_eq!(fast_receipt["exit"].as_i64(), Some(9));
+    server.abort();
+}
+
+// Bullet 2: the finishing job only sweeps when `cfg.sweep` is on.
+#[tokio::test]
+async fn sweep_runs_only_when_configured() {
+    let root = TempRoot::new("sweep-gate");
+    root.make_dir("work/proj");
+    root.make_dir("state");
+    let pi_run = root.script("pi-run.sh", "exit 0");
+
+    let mut orphan = std::process::Command::new("sleep")
+        .arg("60")
+        .process_group(0)
+        .spawn()
+        .expect("spawn orphan");
+    let orphan_pid = orphan.id() as i32;
+    let target = orphan_pid;
+
+    let no_sweep = config_with(&root, &pi_run, &[("SWEEP", "0")]);
+    let ledger = Arc::new(Mutex::new(Ledger::open_in_memory().expect("ledger")));
+    let job_id = unique_job_id();
+    let stub = StubClient::from_job(job_payload(&job_id));
+    let unswept = bridge(no_sweep, Arc::clone(&ledger), &stub);
+    unswept.set_sweep_root(std::process::id() as i32);
+    unswept.set_sweep_filter(move |pid| pid == target);
+    let server = serve(&unswept);
+    assert!(stub.wait_terminal_for(WAIT).await, "job terminal receipt");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        supervisor::pid_alive(orphan_pid),
+        "SWEEP=0 must not reap the orphan"
+    );
+    server.abort();
+
+    let with_sweep = config_with(&root, &pi_run, &[("SWEEP", "1")]);
+    let ledger = Arc::new(Mutex::new(Ledger::open_in_memory().expect("ledger")));
+    let job_id = unique_job_id();
+    let stub = StubClient::from_job(job_payload(&job_id));
+    let swept = bridge(with_sweep, Arc::clone(&ledger), &stub);
+    swept.set_sweep_root(std::process::id() as i32);
+    swept.set_sweep_filter(move |pid| pid == orphan_pid);
+    let server = serve(&swept);
+    assert!(stub.wait_terminal_for(WAIT).await, "job terminal receipt");
+    wait_for(
+        || !supervisor::pid_alive(orphan_pid),
+        "the enabled sweep to reap the orphan",
+    )
+    .await;
+    server.abort();
+    let _ = orphan.wait();
+    let _ = orphan.kill();
+}
+
+// Bullet 6: SIGTERM stops the live group, flushes the ledger and clears heartbeat.
+#[tokio::test]
+async fn sigterm_kills_the_live_group_syncs_the_ledger_and_clears_the_heartbeat() {
+    let root = TempRoot::new("sigterm");
+    root.make_dir("work/proj");
+    root.make_dir("state");
+    let pi_run = root.script(
+        "pi-run.sh",
+        r#"
+mkdir -p logs
+trap 'printf "{\"exit\":143,\"cost\":0}\n" > "logs/pi-sig-$$.run.json"; exit 143' TERM
+printf '{"cost":0}\n' > "logs/pi-sig-$$.status.json"
+while true; do sleep 1; done
+"#,
+    );
+    let cfg = config_with(&root, &pi_run, &[("KILL_MARGIN_S", "0.5")]);
+    let ledger = Arc::new(Mutex::new(Ledger::open_in_memory().expect("ledger")));
+    let job_id = unique_job_id();
+    let stub = StubClient::from_job(job_payload_with(&job_id, "do it", 60, 0.1));
+    let bridge = bridge(cfg, Arc::clone(&ledger), &stub);
+    let server = serve(&bridge);
+
+    let logs = root.join("work/proj/logs");
+    wait_for(
+        || {
+            fs::read_dir(&logs)
+                .map(|entries| {
+                    entries.flatten().any(|entry| {
+                        entry.file_name().to_string_lossy().ends_with(".status.json")
+                    })
+                })
+                .unwrap_or(false)
+        },
+        "the wrapper to install its handler",
+    )
+    .await;
+    let engine = bridge.live_pid(&job_id).expect("registered engine pid");
+    let group = supervisor::pgid_of(engine);
+    assert!(supervisor::group_alive(group));
+
+    bridge.heartbeat_once().await;
+    let busy = heartbeat_publishes(&stub)
+        .pop()
+        .expect("a heartbeat publish");
+    let busy_payload = publish_payload(&busy);
+    assert_eq!(busy_payload["state"], "busy");
+    assert_eq!(busy_payload["job_id"], job_id.as_str());
+    assert_eq!(busy["retain"].as_bool(), Some(true));
+
+    let sync_before = bridge.sync_count();
+    let _handlers = bridge.clone().install_signal_handlers(false);
+    bridge.shutdown(libc::SIGTERM, false).await;
+
+    wait_for(
+        || !supervisor::group_alive(group),
+        "the live group to be killed",
+    )
+    .await;
+    assert!(!supervisor::pid_alive(engine), "the engine pid is gone");
+    assert!(
+        bridge.sync_count() > sync_before,
+        "shutdown must flush the ledger"
+    );
+    let cleared = heartbeat_publishes(&stub)
+        .pop()
+        .expect("a heartbeat clear publish");
+    assert_eq!(cleared["payload"].as_str(), Some(""));
+    assert_eq!(cleared["retain"].as_bool(), Some(true));
+    server.abort();
+}
+

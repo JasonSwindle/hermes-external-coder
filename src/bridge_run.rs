@@ -25,9 +25,19 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(stub) = stub::from_env() {
         let client: Arc<dyn Client> = stub.clone();
         let bridge = Arc::new(Bridge::new(Arc::new(cfg), ledger, client));
+        // Repair reservations a previous life left behind before taking work.
+        bridge.reconcile_once().await;
+        // The signal handlers own a shutdown even before the first job arrives.
+        let _signals = bridge.clone().install_signal_handlers(true);
+        let loops = bridge.clone().spawn_background();
         tokio::select! {
             _ = bridge.clone().serve(Duration::from_millis(50)) => {}
             _ = stub.wait_terminal() => {}
+        }
+        bridge.stop();
+        bridge.shutdown(libc::SIGTERM, false).await;
+        for handle in loops {
+            handle.abort();
         }
         return Ok(());
     }
@@ -61,7 +71,14 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let client: Arc<dyn Client> = client;
 
     let bridge = Arc::new(Bridge::new(Arc::new(cfg), ledger, client));
+    // Repair reservations a previous life left behind before taking work.
+    bridge.reconcile_once().await;
+    let _signals = bridge.clone().install_signal_handlers(true);
+    let _loops = bridge.clone().spawn_background();
     eprintln!("pi-mqtt-bridge: subscribed to {}", JOB_TOPIC);
-    bridge.serve(Duration::from_secs(1)).await;
+    bridge.clone().serve(Duration::from_secs(1)).await;
+    // The signal handler owns the exit code; if the loop stopped for another reason
+    // this still flushes the ledger and clears the retained heartbeat.
+    bridge.shutdown(libc::SIGTERM, false).await;
     Ok(())
 }

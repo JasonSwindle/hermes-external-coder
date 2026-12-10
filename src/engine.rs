@@ -1,27 +1,23 @@
-//! Task-file materialisation and the engine spawn.
+//! Task-file materialisation and the engine spawn primitive.
 //!
 //! Mirrors `_spawn_default` and `_task_file` from bridge.ts: an `@rel` task is
 //! passed through untouched, an inline task is written under the state dir, and
 //! `pi-run run <project> <task-file>` runs with `cwd` in the project.
+//!
+//! [`spawn`] is deliberately synchronous: `tokio::process::Command::spawn` forks
+//! before it returns, so the child pid is registered by the caller before its first
+//! `await`. That window is what a sibling's sweep must not mistake for an orphan.
 
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
 
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 
 use crate::config::Config;
+use crate::supervisor;
 use crate::validate::Job;
-
-/// What the engine did, once it has stopped.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Outcome {
-    pub exit_code: i32,
-    /// True when the bridge killed the child at the job's deadline.
-    pub timed_out: bool,
-}
 
 #[derive(Debug)]
 pub struct SpawnError(pub String);
@@ -33,6 +29,15 @@ impl fmt::Display for SpawnError {
 }
 
 impl std::error::Error for SpawnError {}
+
+/// The live child, registered by the caller, plus the identity evidence reconcile
+/// needs to tell this engine from a reused pid.
+pub struct Spawned {
+    pub child: Child,
+    pub pid: i32,
+    pub pgid: i32,
+    pub start_time: Option<i64>,
+}
 
 /// The file handed to `pi-run` as its second argument.
 pub fn task_file(job: &Job, cfg: &Config) -> io::Result<PathBuf> {
@@ -55,8 +60,11 @@ pub fn task_file(job: &Job, cfg: &Config) -> io::Result<PathBuf> {
     Ok(file)
 }
 
-/// Spawn the engine and wait for it under the job's own deadline.
-pub async fn run(job: &Job, cfg: &Config, task_file: &Path) -> Result<Outcome, SpawnError> {
+/// Fork the engine in its own process group and return immediately.
+///
+/// The caller registers `pid`/`pgid`/`start_time` before it awaits anything, so a
+/// concurrent sweep sees the fresh wrapper as a live job.
+pub fn spawn(job: &Job, cfg: &Config, task_file: &Path) -> Result<Spawned, SpawnError> {
     let mut command = Command::new(cfg.pi_run.as_str());
     command
         .arg("run")
@@ -69,7 +77,9 @@ pub async fn run(job: &Job, cfg: &Config, task_file: &Path) -> Result<Outcome, S
         .env_remove("PI_REQUIRE_EDITS")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .kill_on_drop(true);
+        .kill_on_drop(true)
+        // `detached: true` in the TypeScript bridge: the wrapper leads its own group.
+        .process_group(0);
 
     if !cfg.pi_bin.is_empty() {
         command.env("PI_BIN", cfg.pi_bin.as_str());
@@ -87,27 +97,19 @@ pub async fn run(job: &Job, cfg: &Config, task_file: &Path) -> Result<Outcome, S
         }
     }
 
-    let mut child = command
+    let child = command
         .spawn()
         .map_err(|error| SpawnError(format!("spawn {}: {error}", cfg.pi_run)))?;
 
-    let deadline = Duration::from_secs(job.timeout_s);
-    match tokio::time::timeout(deadline, child.wait()).await {
-        Ok(Ok(status)) => Ok(Outcome {
-            exit_code: exit_code(status),
-            timed_out: false,
-        }),
-        Ok(Err(error)) => Err(SpawnError(format!("wait for {}: {error}", cfg.pi_run))),
-        Err(_) => {
-            // Deadline: kill the direct child, then reap it so the ledger has an exit.
-            let _ = child.kill().await;
-            let status = child.wait().await.ok();
-            Ok(Outcome {
-                exit_code: status.map(exit_code).unwrap_or(-1),
-                timed_out: true,
-            })
-        }
-    }
+    let pid = child.id().map(|id| id as i32).unwrap_or(0);
+    let start_time = supervisor::process_start_time(pid);
+    let pgid = supervisor::pgid_of(pid);
+    Ok(Spawned {
+        child,
+        pid,
+        pgid,
+        start_time,
+    })
 }
 
 fn stderr_log(job: &Job, cfg: &Config) -> Option<std::fs::File> {
@@ -118,7 +120,8 @@ fn stderr_log(job: &Job, cfg: &Config) -> Option<std::fs::File> {
     std::fs::File::create(path).ok()
 }
 
-fn exit_code(status: std::process::ExitStatus) -> i32 {
+/// The bridge's exit convention: a signalled child becomes `128 + signo`.
+pub fn exit_code(status: std::process::ExitStatus) -> i32 {
     if let Some(code) = status.code() {
         return code;
     }

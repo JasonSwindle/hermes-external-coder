@@ -17,6 +17,7 @@ pub mod mqtt;
 pub mod receipt;
 pub mod run;
 pub mod stub;
+pub mod supervisor;
 pub mod validate;
 
 /// Jobs arrive here, QoS 1, never retained.

@@ -227,6 +227,15 @@ fn replay(row: &JobRow, cfg: &Config, ledger: &Ledger) -> Intake {
     }
 }
 
+/// Re-admit a stored queued row on the reconcile/drain path.
+///
+/// This is the same decision a duplicate delivery gets: a queued row at max
+/// attempts finishes `dead`, and a queued row below it is reserved and claimed
+/// again. The caller publishes whatever [`Intake`] comes back.
+pub fn rehydrate(row: &JobRow, cfg: &Config, ledger: &Ledger) -> Intake {
+    replay(row, cfg, ledger)
+}
+
 /// The subset of the stored document needed to re-admit a queued row after a crash.
 #[derive(Debug, serde::Deserialize)]
 struct JobDocument {
