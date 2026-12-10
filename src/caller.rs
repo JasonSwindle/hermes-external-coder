@@ -833,13 +833,16 @@ pub async fn async_main(args: CallerArgs) -> i32 {
         },
     };
 
-    let cfg = match Config::from_env_with(args.host.clone(), port) {
+    let mut cfg = match Config::from_client_env_with(args.host.clone(), port) {
         Ok(cfg) => cfg,
         Err(error) => {
             let _ = writeln!(io.err, "mqtt-req: req: {}", error);
             return 4;
         }
     };
+    // Every `caller::main` invocation is the client; the bridge never comes
+    // through here.
+    cfg.client_mode = true;
 
     run_call(
         args,

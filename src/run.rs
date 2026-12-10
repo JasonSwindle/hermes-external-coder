@@ -110,7 +110,7 @@ fn utc_tm(epoch: f64) -> Option<libc::tm> {
     if !epoch.is_finite() || epoch < i64::MIN as f64 || epoch > i64::MAX as f64 {
         return None;
     }
-    let seconds = epoch as libc::time_t;
+    let seconds = epoch as i64;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     let result = unsafe { libc::gmtime_r(&seconds, &mut tm) };
     if result.is_null() {

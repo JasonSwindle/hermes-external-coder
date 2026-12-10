@@ -3,7 +3,7 @@
 //! The reason codes and their order are the contract, so the checks below are in the
 //! same order as the original and the first failure wins.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde_json::{json, Value};
 
@@ -164,10 +164,18 @@ pub fn validate_job(raw: &[u8], cfg: &Config) -> Result<Job, Refusal> {
         Some(project) if valid_project(project) => project,
         _ => return refuse(&job_id, Reason::BadProject),
     };
-    let project_dir = real_path_maybe(&resolve_path(&cfg.work_root, project));
-    if !project_dir.is_dir() || !is_inside(&cfg.work_root, &project_dir) {
-        return refuse(&job_id, Reason::BadProject);
-    }
+    // A client (`mqtt-req`) only needs the lexical rules: the project lives on
+    // the bridge's filesystem, not the caller's, so existence and containment
+    // are server-side facts decided when the bridge intakes the job.
+    let project_dir = if cfg.client_mode {
+        resolve_path(&cfg.work_root, project)
+    } else {
+        let project_dir = real_path_maybe(&resolve_path(&cfg.work_root, project));
+        if !project_dir.is_dir() || !is_inside(&cfg.work_root, &project_dir) {
+            return refuse(&job_id, Reason::BadProject);
+        }
+        project_dir
+    };
 
     let task = match doc.get("task").and_then(Value::as_str) {
         Some(task) if !task.trim().is_empty() => task,
@@ -179,12 +187,20 @@ pub fn validate_job(raw: &[u8], cfg: &Config) -> Result<Job, Refusal> {
             return refuse(&job_id, Reason::BadTask);
         }
         // An @path is relative to the project, not the work root: the task file
-        // lives with the code it describes.
-        let resolved = real_path_maybe(&resolve_path(&project_dir, relative));
-        if !is_inside(&project_dir, &resolved) {
-            return refuse(&job_id, Reason::BadTask);
+        // lives with the code it describes. The client cannot resolve it against
+        // the bridge's filesystem, so it forwards the relative spelling after a
+        // lexical escape check; the bridge resolves it on intake.
+        if cfg.client_mode {
+            if !lexically_relative(relative) {
+                return refuse(&job_id, Reason::BadTask);
+            }
+        } else {
+            let resolved = real_path_maybe(&resolve_path(&project_dir, relative));
+            if !is_inside(&project_dir, &resolved) {
+                return refuse(&job_id, Reason::BadTask);
+            }
+            task_path = Some(resolved);
         }
-        task_path = Some(resolved);
     }
 
     let timeout_s = match number_field(&doc, "timeout_s") {
@@ -209,9 +225,14 @@ pub fn validate_job(raw: &[u8], cfg: &Config) -> Result<Job, Refusal> {
         .map(str::trim)
         .filter(|tool| !tool.is_empty())
         .collect();
-    if tools
-        .iter()
-        .any(|tool| !cfg.allowed_tools.iter().any(|allowed| allowed == tool))
+    // In client mode an empty allowlist means ALLOWED_TOOLS was unset: the
+    // bridge applies its own allowlist on intake, so any non-empty list is
+    // forwarded. An explicitly configured list is still enforced here.
+    let enforce_tools = !cfg.client_mode || !cfg.allowed_tools.is_empty();
+    if enforce_tools
+        && tools
+            .iter()
+            .any(|tool| !cfg.allowed_tools.iter().any(|allowed| allowed == tool))
     {
         return refuse(&job_id, Reason::BadTools);
     }
@@ -383,6 +404,15 @@ pub fn valid_project(project: &str) -> bool {
         }
     }
     segments >= 1
+}
+
+/// A caller-side `@relative` task: relative and free of `..` components.
+fn lexically_relative(relative: &str) -> bool {
+    let path = Path::new(relative);
+    !path.is_absolute()
+        && !path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
 }
 
 /// `path.resolve(base, child)` for the paths the bridge handles.

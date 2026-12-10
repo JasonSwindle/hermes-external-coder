@@ -4,7 +4,7 @@ A time-boxed proof that a Rust bridge can take over the TypeScript bridge's job
 intake: subscribe to `pi/jobs` over MQTT v5, validate, write a ledger row, spawn
 the engine under a deadline, publish a receipt. The first Rust port card adds the
 `mqtt-req` client; the second adds the `run` engine driver that replaces
-`vendor/pi_run.py`; images and cutover are still out of scope.
+`vendor/pi_run.py`; the image is documented under [Image](#image).
 
 ## Layout
 
@@ -30,6 +30,45 @@ tests/receipt.rs    receipt shape, messages, topics
 tests/req.rs        client exit codes, ordering, republish cap, retained clear
 tests/run.rs        run argv/env/files, event fold, gates, lock and signals
 ```
+
+## Image
+
+`docker/Dockerfile.rust` builds the deployable image. The build context is the
+repository root:
+
+```sh
+docker build -f docker/Dockerfile.rust -t hermes-external-coder:0.1.0 .
+```
+
+The final stage is `gcr.io/distroless/cc-debian12:nonroot`: Debian 12 with glibc,
+but no shell, no Python and no Node. The container runs as uid/gid 1000 with
+`HOME=/home/pi`. `docker run --entrypoint sh` fails there, which is the gate we
+want; `bash` is still present because pi's `bash` tool needs a shell, and `sh` is
+deliberately not shipped.
+
+`pi` is the one executable in the image that is not built from this repository.
+It is not the npm package (that is JavaScript run by Node); it is the
+bun-compiled standalone binary from the v1.8.0 release, so it ships its own
+runtime and needs the image's glibc, not Node. The whole `pi/` tree is copied to
+`/opt/external-coder/pi` so the binary's `assets/`, `theme/`, `export-html/`,
+`native/`, `docs/` and `examples/` directories and its WASM asset stay beside it.
+
+`git` is present because `src/run.rs` measures `changed_paths` with
+`git status --porcelain`. A static git does not exist, so Debian's git and its
+`ldd` closure are copied; the same applies to `/bin/bash`. `ripgrep` backs pi's
+search and bash tooling.
+
+The Rust binary is built for `x86_64-unknown-linux-musl`, which is statically
+linked. A gnu build would need GLIBC_2.39, newer than the deployed image.
+`rusqlite` is `bundled`, so the musl C toolchain is installed in the build stage.
+
+| measured | value |
+|---|---|
+| Rust binary (`external-coder`, musl) | 5,577,784 bytes |
+| `pi/pi` | 123,492,528 bytes |
+| image `hermes-external-coder:0.1.0` | 174,576,397 bytes |
+| previous TypeScript image `pi-runner:dev` | 589,863,273 bytes |
+| idle RSS, deployed container | 15.0 MB (previous TypeScript bridge: 67 MB; Python bridge: 26 MB) |
 
 ## Invocation
 
@@ -65,6 +104,27 @@ subscribe / publish failure, or missing broker configuration. A validation
 refusal prints only `mqtt-req: <reason code>` and publishes nothing.
 
 Line counts (hand-written, `wc -l`): `src/` 4525, `tests/` 2429, total 6954.
+
+## Running it on the box
+
+`/opt/data/scripts/mqtt-req` is a symlink to the installed `external-coder`. The
+binary dispatches on `argv[0]`, so a card's invocation and the daemon are one
+artifact.
+
+Because a symlink cannot export environment, client mode reads the broker from
+the process environment and, when `MQTT_HOST` is absent, from `/opt/data/.env`
+(override the path with `EXTERNAL_CODER_ENV_FILE`). `MQTT_HERMES_URL`
+(`tcp://host:port`), `MQTT_HERMES_USER` and `MQTT_HERMES_PASSWORD` are accepted
+as legacy spellings. The process environment wins over the file.
+
+Client mode validates only what the caller can know: it does not require
+`WORK_ROOT` to exist, it does not resolve `@task` paths against the caller's
+filesystem, and it enforces `ALLOWED_TOOLS` only when that variable is set. The
+bridge remains the authority that decides `bad_project`, `bad_task` and
+`bad_tools` on intake.
+
+The image ships `bash` but not `sh`, and no coreutils: jobs get `bash` builtins,
+`git` and `rg`, not `ls`, `cat` or `head`.
 
 ## `external-coder bridge`
 

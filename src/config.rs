@@ -7,10 +7,14 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The default state directory shared with the TypeScript implementation.
 pub const DEFAULT_STATE_DIR: &str = "/opt/data/state/pi-runner";
+
+/// Where the client looks for broker credentials when the process environment
+/// does not name a host.
+pub const DEFAULT_ENV_FILE: &str = "/opt/data/.env";
 
 /// A configuration problem that should stop the process with a readable line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +36,11 @@ pub struct Config {
     pub mqtt_port: u16,
     pub mqtt_username: Option<String>,
     pub mqtt_password: Option<String>,
+
+    /// True for the `req` / `mqtt-req` client. Client mode skips the checks that
+    /// only the bridge's own filesystem can answer, and enables the env-file
+    /// broker fallback. The bridge never sets it.
+    pub client_mode: bool,
 
     // The TypeScript `Config` knob set.
     pub work_root: PathBuf,
@@ -79,6 +88,69 @@ impl Config {
         })
     }
 
+    /// Read the environment for a client invocation.
+    ///
+    /// When no host is named in the process environment, `/opt/data/.env` (or
+    /// the file named by `EXTERNAL_CODER_ENV_FILE`) supplies the broker. The
+    /// process environment always wins over the file.
+    pub fn from_client_env_with(
+        host_override: Option<String>,
+        port_override: Option<u16>,
+    ) -> Result<Self, ConfigError> {
+        Self::from_client_lookup(host_override, port_override, |name| {
+            std::env::var(name).ok()
+        })
+    }
+
+    /// As [`Config::from_client_env_with`], with a caller-provided environment.
+    pub fn from_client_lookup<F>(
+        host_override: Option<String>,
+        port_override: Option<u16>,
+        lookup: F,
+    ) -> Result<Self, ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let env_file = lookup("EXTERNAL_CODER_ENV_FILE")
+            .filter(|path| !path.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_ENV_FILE));
+        Self::from_client_lookup_with_env_file(host_override, port_override, lookup, &env_file)
+    }
+
+    /// The client config with an explicit env-file path. Missing or unreadable
+    /// files are not errors; only a still-unknown broker host is.
+    pub fn from_client_lookup_with_env_file<F>(
+        host_override: Option<String>,
+        port_override: Option<u16>,
+        lookup: F,
+        env_file: &Path,
+    ) -> Result<Self, ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let host_present = lookup("MQTT_HOST")
+            .filter(|value| !value.is_empty())
+            .is_some()
+            || lookup("PI_RUNNER_MQTT_HOST")
+                .filter(|value| !value.is_empty())
+                .is_some();
+        let file_values = if host_present {
+            BTreeMap::new()
+        } else {
+            read_env_file(env_file)
+        };
+        let merged = move |name: &str| {
+            lookup(name)
+                .filter(|value| !value.is_empty())
+                .or_else(|| {
+                    lookup(&format!("PI_RUNNER_{name}")).filter(|value| !value.is_empty())
+                })
+                .or_else(|| file_values.get(name).cloned())
+        };
+        Self::from_lookup_mode(host_override, port_override, merged, true)
+    }
+
     /// Build a config from a caller-provided environment lookup.
     ///
     /// This exists so tests do not have to mutate process-global state; production
@@ -87,6 +159,18 @@ impl Config {
         host_override: Option<String>,
         port_override: Option<u16>,
         lookup: F,
+    ) -> Result<Self, ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        Self::from_lookup_mode(host_override, port_override, lookup, false)
+    }
+
+    fn from_lookup_mode<F>(
+        host_override: Option<String>,
+        port_override: Option<u16>,
+        lookup: F,
+        client_mode: bool,
     ) -> Result<Self, ConfigError>
     where
         F: Fn(&str) -> Option<String>,
@@ -119,17 +203,25 @@ impl Config {
             }
         };
 
-        let tools = env("ALLOWED_TOOLS")
-            .unwrap_or_else(|| "read,bash".to_string())
-            .split(',')
-            .map(str::trim)
-            .filter(|tool| !tool.is_empty())
-            .map(str::to_string)
-            .collect::<Vec<_>>();
-        let allowed_tools = if tools.is_empty() {
-            vec!["read".to_string(), "bash".to_string()]
-        } else {
-            tools
+        let allowed_tools = match env("ALLOWED_TOOLS") {
+            // In client mode an absent allowlist means "the bridge decides":
+            // the empty vector is the sentinel validate_job uses to skip
+            // enforcement. The bridge keeps its historical default.
+            None if client_mode => Vec::new(),
+            None => vec!["read".to_string(), "bash".to_string()],
+            Some(raw) => {
+                let tools = raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|tool| !tool.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>();
+                if tools.is_empty() {
+                    vec!["read".to_string(), "bash".to_string()]
+                } else {
+                    tools
+                }
+            }
         };
 
         let pi_run = env("PI_RUN").unwrap_or_else(default_pi_run);
@@ -139,6 +231,7 @@ impl Config {
             mqtt_port,
             mqtt_username: env("MQTT_USERNAME"),
             mqtt_password: env("MQTT_PASSWORD"),
+            client_mode,
             work_root: PathBuf::from(
                 env("WORK_ROOT").unwrap_or_else(|| "/opt/data/work".to_string()),
             ),
@@ -177,6 +270,7 @@ impl Config {
             mqtt_port: 1883,
             mqtt_username: None,
             mqtt_password: None,
+            client_mode: false,
             state_dir: work_root.join(".state"),
             work_root,
             allowed_tools: vec!["read".to_string(), "bash".to_string()],
@@ -221,6 +315,94 @@ fn default_pi_run() -> String {
     std::env::current_exe()
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "pi-run".to_string())
+}
+
+/// Read the simple `KEY=VALUE` subset of an env file used by the deployed box.
+///
+/// Blank lines and `#` comments are skipped, surrounding single or double quotes
+/// are removed, and there is no `export` handling or interpolation. A missing or
+/// unparsable file yields an empty map; the caller decides what a missing value
+/// means.
+pub fn read_env_file(path: &Path) -> BTreeMap<String, String> {
+    let mut raw = BTreeMap::new();
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return BTreeMap::new();
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        raw.insert(key.to_string(), strip_quotes(value.trim()).to_string());
+    }
+    canonical_env(&raw)
+}
+
+fn strip_quotes(value: &str) -> &str {
+    if value.len() >= 2 {
+        let bytes = value.as_bytes();
+        let first = bytes[0];
+        let last = bytes[value.len() - 1];
+        if (first == b'"' && last == b'"') || (first == b'\'' && last == b'\'') {
+            return &value[1..value.len() - 1];
+        }
+    }
+    value
+}
+
+/// Map the legacy `MQTT_HERMES_*` spellings onto the canonical names. Canonical
+/// keys already in the file win over the legacy spelling.
+fn canonical_env(raw: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for name in [
+        "MQTT_HOST",
+        "MQTT_PORT",
+        "MQTT_USERNAME",
+        "MQTT_PASSWORD",
+    ] {
+        if let Some(value) = raw.get(name).filter(|value| !value.is_empty()) {
+            out.insert(name.to_string(), (*value).clone());
+        }
+    }
+    if let Some(url) = raw.get("MQTT_HERMES_URL") {
+        if let Some((host, port)) = parse_broker_url(url) {
+            out.entry("MQTT_HOST".to_string()).or_insert(host);
+            out.entry("MQTT_PORT".to_string()).or_insert(port.to_string());
+        }
+    }
+    if let Some(user) = raw.get("MQTT_HERMES_USER").filter(|value| !value.is_empty()) {
+        out.entry("MQTT_USERNAME".to_string())
+            .or_insert_with(|| (*user).clone());
+    }
+    if let Some(password) = raw
+        .get("MQTT_HERMES_PASSWORD")
+        .filter(|value| !value.is_empty())
+    {
+        out.entry("MQTT_PASSWORD".to_string())
+            .or_insert_with(|| (*password).clone());
+    }
+    out
+}
+
+fn parse_broker_url(raw: &str) -> Option<(String, u16)> {
+    let rest = raw.trim().strip_prefix("tcp://")?;
+    let (host, port) = rest.rsplit_once(':')?;
+    let host = host.trim();
+    if host.is_empty() {
+        return None;
+    }
+    let port = port.split('/').next()?.trim().parse::<u16>().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some((host.to_string(), port))
 }
 
 /// Honour the bare name from the contract, then the prefixed spelling.

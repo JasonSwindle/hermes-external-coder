@@ -1028,11 +1028,13 @@ impl Bridge {
             let first = live.keys().next().cloned();
             (!live.is_empty(), first)
         };
+        let state = if busy { "busy" } else { "idle" };
+        let pid = std::process::id();
         let payload = json!({
             "ts": ledger::now_seconds(),
-            "state": if busy { "busy" } else { "idle" },
-            "job_id": job_id,
-            "pid": std::process::id(),
+            "state": state,
+            "job_id": job_id.clone(),
+            "pid": pid,
         });
         if let Err(error) = self
             .client
@@ -1045,7 +1047,14 @@ impl Bridge {
             .await
         {
             self.log.warning(&format!("mqtt: heartbeat: {error}"));
+            return;
         }
+        self.log.action(
+            logging::Level::Debug,
+            "heartbeat",
+            Some(job_id_or_dash(job_id.as_deref().unwrap_or_default())),
+            &[("state", json!(state)), ("pid", json!(pid))],
+        );
     }
 
     /// True when the retained heartbeat on `cfg.heartbeat_topic` is younger than

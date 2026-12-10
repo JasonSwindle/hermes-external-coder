@@ -1849,6 +1849,32 @@ fn logger_level_filters_info() {
     );
 }
 
+#[test]
+fn heartbeat_debug_action_names_state_job_and_pid() {
+    let debug = Logger::new("DEBUG", "access").expect("debug logger");
+    let busy = debug.render(
+        Level::Debug,
+        "heartbeat",
+        Some("job-1"),
+        &[("state", json!("busy")), ("pid", json!(42))],
+    );
+    assert_eq!(busy, "heartbeat job=job-1 state=busy pid=42");
+
+    let idle = debug.render(
+        Level::Debug,
+        "heartbeat",
+        None,
+        &[("state", json!("idle")), ("pid", json!(42))],
+    );
+    assert_eq!(idle, "heartbeat job=- state=idle pid=42");
+
+    let info = Logger::new("INFO", "access").expect("info logger");
+    assert!(
+        !info.enabled(Level::Debug),
+        "LOG_LEVEL=INFO must stay silent"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Heartbeat, incumbent detection and topic filtering
 // ---------------------------------------------------------------------------

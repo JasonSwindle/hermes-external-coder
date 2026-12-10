@@ -2,7 +2,7 @@
 //! a publish only reaches a subscriber that subscribed first, and the log is
 //! the observable proof of ordering.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -16,7 +16,7 @@ use pi_mqtt_bridge::caller::{
     RequestOptions, Transport, TransportError,
 };
 use pi_mqtt_bridge::config::Config;
-use pi_mqtt_bridge::validate::canonical_uuid4;
+use pi_mqtt_bridge::validate::{canonical_uuid4, validate_job, Reason};
 
 const UUID4: &str = "3f8b6d2a-9c4e-4b1a-8f2d-1e2c3b4a5d6e";
 
@@ -333,6 +333,19 @@ fn pretty_line(value: &Value) -> String {
         serde_json::to_string_pretty(&normalise_numbers(value))
             .expect("serialise expected receipt")
     )
+}
+
+fn env_map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+        .collect()
+}
+
+fn client_config(pairs: &[(&str, &str)]) -> Config {
+    let values = env_map(pairs);
+    Config::from_client_lookup(None, None, |name| values.get(name).cloned())
+        .expect("client config")
 }
 
 // -- job construction -------------------------------------------------------
@@ -672,6 +685,143 @@ async fn a_claimed_receipt_stops_republishing() {
         2,
         "publish count grew after the claim"
     );
+}
+
+// -- client mode: the caller is not the server -------------------------------
+
+#[tokio::test]
+async fn client_mode_publishes_without_the_project_on_the_caller_filesystem() {
+    let root = TempRoot::new("client-absent-project");
+    // WORK_ROOT is deliberately unset. The default work root is the bridge's,
+    // not the caller's, and the project does not exist on this filesystem.
+    let cfg = client_config(&[("MQTT_HOST", "broker"), ("MQTT_PORT", "1883")]);
+    assert!(cfg.client_mode);
+    assert_eq!(cfg.work_root, PathBuf::from("/opt/data/work"));
+
+    let broker = FakeBroker::default();
+    broker.schedule(1, "ok");
+    let args = job_file(&root, &job_doc(UUID4));
+
+    let (code, _stdout, stderr) = run_high(args, cfg, broker.clone()).await;
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+    assert_eq!(broker.job_publish_count(), 1, "the job must be published");
+}
+
+#[tokio::test]
+async fn client_mode_still_refuses_a_lexical_project_escape() {
+    let root = TempRoot::new("client-project-escape");
+    let mut cfg = Config::for_tests(root.path().to_path_buf());
+    cfg.client_mode = true;
+    let broker = FakeBroker::default();
+    let mut doc = job_doc(UUID4);
+    doc["project"] = json!("../escape");
+
+    let (code, stdout, stderr) = run_high(job_file(&root, &doc), cfg, broker.clone()).await;
+    assert_eq!(code, 4);
+    assert_eq!(stderr, "mqtt-req: bad_project\n");
+    assert!(stdout.is_empty());
+    assert!(broker.log().is_empty(), "refusal must publish nothing");
+}
+
+#[tokio::test]
+async fn client_mode_forwards_tools_when_allowed_tools_is_unset() {
+    let cfg = client_config(&[("MQTT_HOST", "broker"), ("MQTT_PORT", "1883")]);
+    assert!(cfg.allowed_tools.is_empty(), "unset is the client sentinel");
+    let broker = FakeBroker::default();
+    broker.schedule(1, "ok");
+    let args = CallerArgs {
+        project: Some("proj".to_string()),
+        task: Some("do the thing".to_string()),
+        tools: Some("read,bash,edit,write".to_string()),
+        ..CallerArgs::default()
+    };
+
+    let (code, _stdout, stderr) = run_high(args, cfg, broker.clone()).await;
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let published = broker.job_publishes();
+    assert_eq!(published.len(), 1);
+    let job: Value = serde_json::from_slice(&published[0].0).expect("job JSON");
+    assert_eq!(job["tools"], "read,bash,edit,write");
+}
+
+#[tokio::test]
+async fn client_mode_enforces_an_explicit_allowed_tools_list() {
+    let cfg = client_config(&[
+        ("MQTT_HOST", "broker"),
+        ("MQTT_PORT", "1883"),
+        ("ALLOWED_TOOLS", "read,bash"),
+    ]);
+    let broker = FakeBroker::default();
+    let args = CallerArgs {
+        project: Some("proj".to_string()),
+        task: Some("do the thing".to_string()),
+        tools: Some("edit".to_string()),
+        ..CallerArgs::default()
+    };
+
+    let (code, stdout, stderr) = run_high(args, cfg, broker.clone()).await;
+    assert_eq!(code, 4);
+    assert_eq!(stderr, "mqtt-req: bad_tools\n");
+    assert!(stdout.is_empty());
+    assert!(broker.log().is_empty(), "refusal must publish nothing");
+}
+
+#[test]
+fn client_env_file_supplies_legacy_broker_names_and_environment_wins() {
+    let root = TempRoot::new("client-env-file");
+    let env_file = root.write(
+        ".env",
+        concat!(
+            "# the deployed box keeps these here\n",
+            "MQTT_HERMES_URL=\"tcp://mqtt.intra.swindle.casa:1883\"\n",
+            "MQTT_HERMES_USER='operator'\n",
+            "MQTT_HERMES_PASSWORD=s3cret\n",
+        ),
+    );
+
+    let empty: BTreeMap<String, String> = BTreeMap::new();
+    let cfg = Config::from_client_lookup_with_env_file(
+        None,
+        None,
+        |name| empty.get(name).cloned(),
+        &env_file,
+    )
+    .expect("env-file config");
+    assert!(cfg.client_mode);
+    assert_eq!(cfg.mqtt_host, "mqtt.intra.swindle.casa");
+    assert_eq!(cfg.mqtt_port, 1883);
+    assert_eq!(cfg.mqtt_username.as_deref(), Some("operator"));
+    assert_eq!(cfg.mqtt_password.as_deref(), Some("s3cret"));
+
+    let overrides = env_map(&[
+        ("MQTT_HOST", "other.broker"),
+        ("MQTT_PORT", "1999"),
+        ("MQTT_USERNAME", "other-user"),
+        ("MQTT_PASSWORD", "other-pass"),
+    ]);
+    let cfg = Config::from_client_lookup_with_env_file(
+        None,
+        None,
+        |name| overrides.get(name).cloned(),
+        &env_file,
+    )
+    .expect("overridden config");
+    assert_eq!(cfg.mqtt_host, "other.broker");
+    assert_eq!(cfg.mqtt_port, 1999);
+    assert_eq!(cfg.mqtt_username.as_deref(), Some("other-user"));
+    assert_eq!(cfg.mqtt_password.as_deref(), Some("other-pass"));
+}
+
+#[test]
+fn bridge_validation_still_requires_the_project_directory() {
+    let root = TempRoot::new("bridge-absent-project");
+    let cfg = Config::for_tests(root.path().to_path_buf());
+    assert!(!cfg.client_mode);
+
+    let refusal = validate_job(&job_bytes(&job_doc(UUID4)), &cfg)
+        .expect_err("a non-existent project is still a bad_project on the bridge");
+    assert_eq!(refusal.reason, Reason::BadProject);
 }
 
 // -- argv[0] dispatch and usage before configuration ------------------------

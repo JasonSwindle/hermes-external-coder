@@ -1,0 +1,133 @@
+# Build from the repository root:
+#   docker build -f docker/Dockerfile.rust -t hermes-external-coder:0.1.0 .
+#
+# The final base is Debian 12 plus a glibc dynamic loader, but no shell, Python
+# or Node. The Rust binary is static musl because the gnu build needs GLIBC_2.39,
+# which the deployed image does not provide.
+
+# ---------------------------------------------------------------------------
+# 1. Rust binary: x86_64-unknown-linux-musl, statically linked.
+# ---------------------------------------------------------------------------
+FROM rust:1.83-slim AS build
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends musl-tools pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN rustup target add x86_64-unknown-linux-musl
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+
+ENV CC_x86_64_unknown_linux_musl=musl-gcc \
+    AR_x86_64_unknown_linux_musl=ar
+
+RUN cargo build --release --locked --target x86_64-unknown-linux-musl
+
+# The final stage has no shell, so the compatibility name is prepared here.
+# COPY resolves a symlink when the source is that symlink, but preserves it when
+# copying a directory tree, so stage both entries in /out/bin and copy the dir.
+RUN mkdir -p /out/bin \
+    && cp /src/target/x86_64-unknown-linux-musl/release/external-coder /out/bin/external-coder \
+    && ln -s external-coder /out/bin/mqtt-req
+
+# ---------------------------------------------------------------------------
+# 2. Runtime tools. The distroless image has glibc but no shell or package
+#    manager, and git/rg/bash are dynamically linked against bookworm's glibc.
+# ---------------------------------------------------------------------------
+FROM debian:bookworm-slim AS tools
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        git \
+        ripgrep \
+        bash \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Measured closure for these three binaries on debian:bookworm-slim:
+#   /lib/x86_64-linux-gnu/libc.so.6
+#   /lib/x86_64-linux-gnu/libgcc_s.so.1
+#   /lib/x86_64-linux-gnu/libm.so.6
+#   /lib/x86_64-linux-gnu/libpcre2-8.so.0
+#   /lib/x86_64-linux-gnu/libtinfo.so.6
+#   /lib/x86_64-linux-gnu/libz.so.1
+# The closure is copied from ldd at build time, not hardcoded, so a base bump
+# cannot silently drop a library. The loader stays the distroless one.
+RUN set -eux; \
+    mkdir -p /tools/bin /tools/usr/bin /tools/usr/lib/git-core; \
+    cp -aL /bin/bash /tools/bin/bash; \
+    cp -aL /usr/bin/git /tools/usr/bin/git; \
+    cp -aL /usr/bin/rg /tools/usr/bin/rg; \
+    cp -aL /usr/lib/git-core/git /tools/usr/lib/git-core/git; \
+    for binary in /usr/bin/git /usr/bin/rg /bin/bash; do \
+        ldd "$binary" | awk '/=> \// { print $3 }' | while read -r lib; do \
+            [ -n "$lib" ] || continue; \
+            mkdir -p "/tools$(dirname "$lib")"; \
+            cp -aL "$lib" "/tools$lib"; \
+        done; \
+    done
+
+# ---------------------------------------------------------------------------
+# 3. The engine. Only the bun-compiled standalone release is usable; it embeds
+#    its own runtime and needs glibc, not Node. Copy the whole pi/ tree.
+# ---------------------------------------------------------------------------
+FROM debian:bookworm-slim AS pi
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN set -eux; \
+    curl -fsSL -o /tmp/pi.tar.gz \
+        https://github.com/earendil-works/pi/releases/download/v1.8.0/pi-linux-x64.tar.gz; \
+    echo "acb943e33e71fe6f4db786f869724d3f43fa20dccac5d6b6b7e0d7461831a2f0  /tmp/pi.tar.gz" \
+        | sha256sum -c -; \
+    mkdir -p /pi; \
+    tar -xzf /tmp/pi.tar.gz -C /pi --strip-components=1; \
+    rm -f /tmp/pi.tar.gz; \
+    test -x /pi/pi
+
+# ---------------------------------------------------------------------------
+# 4. Filesystem bits distroless cannot create for itself: home, a writable /tmp,
+#    and the pi identity. Keep the base's root and nonroot entries.
+# ---------------------------------------------------------------------------
+FROM debian:bookworm-slim AS scaffold
+
+RUN set -eux; \
+    mkdir -p /rootfs/home/pi/.pi/agent /rootfs/tmp /rootfs/etc; \
+    chmod 0755 /rootfs/home/pi; \
+    chown -R 1000:1000 /rootfs/home/pi; \
+    chmod 1777 /rootfs/tmp; \
+    printf '%s\n' \
+        'root:x:0:0:root:/root:/sbin/nologin' \
+        'nonroot:x:65532:65532:nonroot:/home/nonroot:/sbin/nologin' \
+        'pi:x:1000:1000:pi:/home/pi:/bin/bash' \
+        > /rootfs/etc/passwd; \
+    printf '%s\n' \
+        'root:x:0:' \
+        'nonroot:x:65532:' \
+        'pi:x:1000:' \
+        > /rootfs/etc/group
+
+# ---------------------------------------------------------------------------
+# 5. Final image: glibc, no shell, no Python, no Node, uid/gid 1000.
+# ---------------------------------------------------------------------------
+FROM gcr.io/distroless/cc-debian12:nonroot
+
+COPY --from=build /out/bin/ /opt/external-coder/bin/
+COPY --from=pi /pi /opt/external-coder/pi
+COPY --from=tools /tools/ /
+COPY --from=scaffold /rootfs/ /
+
+ENV PATH=/opt/external-coder/bin:/usr/bin:/bin \
+    HOME=/home/pi \
+    PI_BIN=/opt/external-coder/pi/pi \
+    PI_RUN=/opt/external-coder/bin/external-coder \
+    WORK_ROOT=/work \
+    STATE_DIR=/state
+
+USER 1000:1000
+
+ENTRYPOINT ["/opt/external-coder/bin/external-coder","bridge"]

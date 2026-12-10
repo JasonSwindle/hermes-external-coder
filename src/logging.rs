@@ -245,7 +245,7 @@ pub fn local_ts() -> String {
     // to them; `tm` is zeroed, `buffer` is a valid writable array, and the format
     // is a NUL-terminated literal.
     unsafe {
-        let now: libc::time_t = libc::time(std::ptr::null_mut());
+        let now: i64 = libc::time(std::ptr::null_mut());
         let mut tm: libc::tm = std::mem::zeroed();
         if libc::localtime_r(&now, &mut tm).is_null() {
             return "1970-01-01T00:00:00+0000".to_string();
