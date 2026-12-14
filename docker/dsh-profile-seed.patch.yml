@@ -1,0 +1,14 @@
+# dsh lane profile seed patch.
+# Card 4 places this file at <DSH_HOME>/cordis.patch.yml (host path bound to
+# /home/pi/.dsh). The top-level DSH_HOME patch layer is composed after the
+# bundle layers by every profile, so both headless and web see these rows.
+#
+# GATE 1 (2026-12-14): child subagent usage does not fold into the parent's
+# step_end totals, so hiding the delegation tools keeps MAX_JOB_COST_USD and
+# DAILY_BUDGET_USD enforceable.
+- id: tool-subagent
+  disabled: true
+- id: tool-agent-team
+  disabled: true
+- id: tool-subagent-fork
+  disabled: true
