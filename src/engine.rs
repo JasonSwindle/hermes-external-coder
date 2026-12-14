@@ -107,6 +107,16 @@ pub fn spawn(job: &Job, cfg: &Config, task_file: &Path) -> Result<Spawned, Spawn
         if !cfg.deepseek_api_key.is_empty() {
             command.env("DEEPSEEK_API_KEY", cfg.deepseek_api_key.as_str());
         }
+        // node-addon-native-custom-loader materialises its native binding into
+        // os.tmpdir() unless NARB_DISABLE_NATIVE_CACHE=1; the lane container's
+        // /tmp is a noexec tmpfs, so env_clear dropping this flag makes dsh's
+        // host preparation fail before the first turn. Forward the bridge's
+        // value (the image ENV carries it) into the run child.
+        if let Ok(value) = std::env::var("NARB_DISABLE_NATIVE_CACHE") {
+            if !value.is_empty() {
+                command.env("NARB_DISABLE_NATIVE_CACHE", value);
+            }
+        }
     }
 
     match stderr_log(job, cfg) {
