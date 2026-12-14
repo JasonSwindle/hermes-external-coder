@@ -4,6 +4,13 @@ The box's coding lane, as one self-contained binary. It subscribes to the config
 
 Status: deployed. The container `external-coder` has run `hermes-external-coder:0.1.0` since 2026-12-10, serving cards. What stays behind as the revert is named under [Rollback](#rollback).
 
+## Documentation
+
+The published documentation site is at
+[https://jasonswindle.github.io/hermes-external-coder/](https://jasonswindle.github.io/hermes-external-coder/).
+Its source lives in this repository under [`docs/`](docs/) and is built with
+Astro and Starlight.
+
 ## Layout
 
 ```

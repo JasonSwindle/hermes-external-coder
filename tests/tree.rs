@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 const ROOT_ALLOW: &[&str] = &[
     "Cargo.toml", "Cargo.lock", "src", "tests", "docker", "docs", "README.md", "target", ".git",
-    ".gitignore", ".dockerignore", "vendor", "spec", "scripts",
+    ".gitignore", ".dockerignore", "vendor", "spec", "scripts", ".github",
 ];
 
 // `spec/` holds the pi-run v5 reference implementation and `scripts/` the differential
