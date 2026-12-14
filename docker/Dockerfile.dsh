@@ -1,0 +1,116 @@
+# Build from the repository root:
+#   docker build -f docker/Dockerfile.dsh -t hermes-external-coder-dsh:0.1.0 .
+#
+# One lane container: the bridge (HARNESS=dsh) plus dsh's native web UI on port
+# 3080, both sharing DSH_HOME=/home/pi/.dsh so the web UI lists the lane's own
+# sessions. Profiles are not baked into the image: an empty DSH_HOME is
+# initialised on first run.
+#
+# The image runs with a read-only root filesystem and tmpfs /tmp. Keep TMPDIR
+# unset: dsh's workspace-write fs sandbox allows writes under os.tmpdir(), so
+# /tmp must stay container-ephemeral (never a host bind).
+
+# ---------------------------------------------------------------------------
+# 1. Rust binary: x86_64-unknown-linux-musl, statically linked
+#    (mirrors docker/Dockerfile.rust; do not edit that file for this image).
+# ---------------------------------------------------------------------------
+FROM rust:1.83-slim AS build
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends musl-tools pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN rustup target add x86_64-unknown-linux-musl
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+
+ENV CC_x86_64_unknown_linux_musl=musl-gcc \
+    AR_x86_64_unknown_linux_musl=ar
+
+RUN cargo build --release --locked --target x86_64-unknown-linux-musl
+
+RUN mkdir -p /out/bin \
+    && cp /src/target/x86_64-unknown-linux-musl/release/external-coder /out/bin/external-coder \
+    && ln -s external-coder /out/bin/mqtt-req
+
+# ---------------------------------------------------------------------------
+# 2. Runtime: pinned Node satisfying @deepseek-ai/dsh@0.3.0-rc.2 engines
+#    (^24.22.3 || >=26.13.1), plus the pinned dsh release.
+# ---------------------------------------------------------------------------
+FROM node:24.22.3-trixie
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN set -eux; \
+    test "$(node --version)" = "v24.22.3"; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+        git \
+        ripgrep \
+        bash \
+        curl \
+        ca-certificates; \
+    rm -rf /var/lib/apt/lists/*
+
+RUN set -eux; \
+    npm install -g --no-audit --no-fund @deepseek-ai/dsh@0.3.0-rc.2; \
+    npm cache clean --force; \
+    test "$(dsh --version)" = "0.3.0-rc.2"
+
+# ---------------------------------------------------------------------------
+# 3. Identity uid/gid 1000 (pi), home, mount points, and the binary.
+# ---------------------------------------------------------------------------
+RUN set -eux; \
+    if getent passwd 1000 >/dev/null; then \
+        existing="$(getent passwd 1000 | cut -d: -f1)"; \
+        if [ "$existing" != "pi" ]; then \
+            existing_group="$(id -gn "$existing")"; \
+            if [ "$existing_group" != "pi" ] && ! getent group pi >/dev/null; then \
+                groupmod -n pi "$existing_group"; \
+            fi; \
+            usermod -l pi -d /home/pi -m "$existing"; \
+        fi; \
+    else \
+        groupadd -g 1000 pi; \
+        useradd -u 1000 -g 1000 -d /home/pi -m -s /bin/bash pi; \
+    fi; \
+    mkdir -p /home/pi/.dsh /opt/external-coder/bin /opt/external-coder/share /work /state; \
+    chown 1000:1000 /home/pi /home/pi/.dsh /work /state; \
+    chmod 0755 /home/pi /home/pi/.dsh; \
+    test "$(id -u pi)" = "1000"; \
+    test "$(id -g pi)" = "1000"
+
+COPY --from=build /out/bin/ /opt/external-coder/bin/
+COPY docker/dsh-entrypoint.sh /usr/local/bin/dsh-entrypoint.sh
+COPY docker/dsh-web.patch.yml /opt/external-coder/share/dsh-web.patch.yml
+COPY docker/dsh-profile-seed.patch.yml /opt/external-coder/share/dsh-profile-seed.patch.yml
+
+RUN set -eux; \
+    chmod 0755 /usr/local/bin/dsh-entrypoint.sh; \
+    chmod 0644 /opt/external-coder/share/dsh-web.patch.yml /opt/external-coder/share/dsh-profile-seed.patch.yml; \
+    chown -R 0:0 /opt/external-coder /usr/local/bin/dsh-entrypoint.sh; \
+    test "$(dsh --version)" = "0.3.0-rc.2"
+
+# node-addon-native-custom-loader copies the native binding into os.tmpdir()
+# and loads it from there; docker --tmpfs /tmp is noexec, so that load fails.
+# Load the binding straight from the read-only image instead.
+ENV NARB_DISABLE_NATIVE_CACHE=1 \
+    PATH=/opt/external-coder/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin \
+    HOME=/home/pi \
+    DSH_HOME=/home/pi/.dsh \
+    HARNESS=dsh \
+    TOPIC_NS=dsh \
+    WORK_ROOT=/work \
+    STATE_DIR=/state \
+    DSH_PERMISSION_MODE=workspace-write \
+    PI_RUN=/opt/external-coder/bin/external-coder
+
+EXPOSE 3080
+
+USER 1000:1000
+WORKDIR /home/pi
+
+ENTRYPOINT ["/usr/local/bin/dsh-entrypoint.sh"]
+CMD ["both"]

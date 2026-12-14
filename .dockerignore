@@ -1,0 +1,5 @@
+target/
+.git/
+logs/
+**/*.tmp
+.pi-task.md

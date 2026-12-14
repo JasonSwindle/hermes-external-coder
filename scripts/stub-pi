@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""Deterministic stand-in for the headless pi CLI.
+
+The run wrapper's contract is its argv/env/stdin/files/exit status, so this stub
+records the call and emits a fixed -p --mode json event stream.  It is only used
+by scripts/differential.py; it never touches the network.
+"""
+
+import json
+import os
+import sys
+import time
+
+
+def env_value(name):
+    return os.environ.get(name)
+
+
+def dump_call(stdin_len):
+    dump_dir = os.environ.get("STUB_DUMP")
+    if not dump_dir:
+        return
+    try:
+        os.makedirs(dump_dir, exist_ok=True)
+        payload = {
+            "argv": sys.argv[1:],
+            "cwd": os.getcwd(),
+            "stdin_len": stdin_len,
+            "env": {
+                name: env_value(name)
+                for name in (
+                    "PI_MODEL",
+                    "PI_TOOLS",
+                    "PI_TIMEOUT",
+                    "PI_SESSION_MODE",
+                    "PI_SESSION_ID",
+                    "PI_BIN",
+                    "DEEPSEEK_API_KEY",
+                )
+            },
+        }
+        with open(os.path.join(dump_dir, "pi-call.json"), "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, sort_keys=False)
+            fh.write("\n")
+    except OSError:
+        # The wrapper contract is not the dump; a read-only dump path must not
+        # change what the stub emits.
+        pass
+
+
+def delay():
+    try:
+        seconds = float(os.environ.get("STUB_DELAY", "0.02"))
+    except ValueError:
+        seconds = 0.02
+    if seconds > 0:
+        time.sleep(seconds)
+
+
+def tail():
+    try:
+        seconds = float(os.environ.get("STUB_TAIL", "0.10"))
+    except ValueError:
+        seconds = 0.10
+    if seconds > 0:
+        time.sleep(seconds)
+
+
+def emit(event):
+    line = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+    sys.stdout.buffer.write(line.encode("utf-8") + b"\n")
+    sys.stdout.buffer.flush()
+    delay()
+
+
+def text_stream(mode):
+    """Events shared by every mode that produces an assistant answer."""
+    emit({"type": "session", "id": "stub-session-1"})
+    emit(
+        {
+            "type": "tool_execution_start",
+            "toolName": "read",
+            "args": {"path": "README.md"},
+        }
+    )
+    emit(
+        {
+            "type": "tool_execution_end",
+            "toolName": "read",
+            "isError": False,
+        }
+    )
+    emit(
+        {
+            "type": "tool_execution_start",
+            "toolName": "edit",
+            "args": {"path": "agent-note.txt"},
+        }
+    )
+    emit(
+        {
+            "type": "tool_execution_end",
+            "toolName": "edit",
+            "isError": False,
+        }
+    )
+    emit({"type": "message_update", "assistantMessageEvent": {"type": "text_start"}})
+    emit(
+        {
+            "type": "message_update",
+            "assistantMessageEvent": {"type": "text_delta", "delta": "Résumé ✓ "},
+        }
+    )
+    emit(
+        {
+            "type": "message_update",
+            "assistantMessageEvent": {"type": "text_delta", "delta": "naïve answer"},
+        }
+    )
+    emit(
+        {
+            "type": "message_update",
+            "assistantMessageEvent": {
+                "type": "text_end",
+                "content": "Résumé ✓ naïve answer",
+            },
+        }
+    )
+    emit(
+        {
+            "type": "turn_end",
+            "message": {
+                "role": "assistant",
+                "model": "stub-model",
+                "provider": "stub-provider",
+                "usage": {
+                    "input": 12,
+                    "output": 3,
+                    "cacheRead": 4,
+                    "cacheWrite": 5,
+                    "reasoning": 6,
+                    "totalTokens": 21,
+                    "cost": {"total": 0.01, "totalFromProvider": 0.99},
+                },
+                "stopReason": "toolUse",
+            },
+        }
+    )
+    emit(
+        {
+            "type": "turn_end",
+            "message": {
+                "role": "assistant",
+                "usage": {
+                    "input": 8,
+                    "output": 5,
+                    "cacheRead": 2,
+                    "cacheWrite": 1,
+                    "reasoning": 3,
+                    "totalTokens": 13,
+                    "cost": 0.02,
+                },
+                "stopReason": "stop",
+            },
+        }
+    )
+
+    if mode == "length":
+        emit(
+            {
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "truncated ✓ answer"}],
+                    "stopReason": "length",
+                },
+            }
+        )
+        emit({"type": "agent_settled", "aborted": False})
+        return
+
+    if mode == "aborted":
+        emit(
+            {
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "partial ✓ answer"}],
+                    "stopReason": "stop",
+                },
+            }
+        )
+        emit({"type": "agent_settled", "aborted": True})
+        return
+
+    if mode == "error_stop":
+        emit(
+            {
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "failed ✓ answer"}],
+                    "stopReason": "error",
+                },
+            }
+        )
+        emit({"type": "agent_settled", "aborted": False})
+        return
+
+    emit(
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "Résumé ✓"},
+                    {"type": "text", "text": "naïve answer"},
+                ],
+                "stopReason": "stop",
+            },
+        }
+    )
+    emit({"type": "agent_settled", "aborted": False})
+
+
+def main():
+    stdin_len = len(sys.stdin.buffer.read())
+    dump_call(stdin_len)
+    mode = os.environ.get("STUB_MODE", "ok")
+
+    if mode == "changes":
+        try:
+            with open("agent-output.txt", "w", encoding="utf-8") as fh:
+                fh.write("stub changed ✓\n")
+        except OSError:
+            pass
+        text_stream("ok")
+    elif mode in ("ok", "length", "aborted", "error_stop"):
+        text_stream(mode)
+    elif mode == "notext":
+        emit({"type": "session", "id": "stub-session-1"})
+        emit(
+            {
+                "type": "turn_end",
+                "message": {
+                    "role": "assistant",
+                    "model": "stub-model",
+                    "provider": "stub-provider",
+                    "usage": {
+                        "input": 1,
+                        "output": 0,
+                        "cacheRead": 0,
+                        "cacheWrite": 0,
+                        "reasoning": 0,
+                        "totalTokens": 1,
+                        "cost": {"total": 0.001, "totalFromProvider": 0.5},
+                    },
+                    "stopReason": "stop",
+                },
+            }
+        )
+        emit({"type": "agent_settled", "aborted": False})
+    elif mode == "exit6":
+        emit({"type": "session", "id": "stub-session-1"})
+        tail()
+        return 3
+    elif mode == "slow":
+        emit({"type": "session", "id": "stub-session-1"})
+        time.sleep(30)
+        return 0
+    else:
+        emit({"type": "session", "id": "stub-session-1"})
+        text_stream("ok")
+
+    tail()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

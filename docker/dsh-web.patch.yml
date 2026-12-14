@@ -1,0 +1,20 @@
+# Web-profile overlay passed by dsh-entrypoint.sh (--patch).
+# No Chromium or desktop stack exists in this image.
+#
+# 0.3.0-rc.2 web --dump-config rows inspected 2026-12-14:
+#   - ui-cua: '@deepseek-ai/dsh-cua' disabled on platform !== darwin && !== win32
+#   - cua-runtime group: cua-provider-registry (dsh-computer-use, registry only),
+#     cua-macos disabled on linux, cua-windows disabled on linux,
+#     frame-forwarding, app-cast, cua-animations
+#   - ui-sidebar-browser: disabled unless profileContext.name === 'desktop'
+#   - workspace-dependencies: disabled unless desktop
+#   - openBrowser: false via --no-open
+#   - tool-web: '@deepseek-ai/dsh-tool-web' (HTTP search/fetch, no browser)
+# None needs Chromium on Linux; disable the desktop/browser rows explicitly so
+# the image never depends on platform expressions.
+- id: ui-cua
+  disabled: true
+- id: cua-runtime
+  disabled: true
+- id: ui-sidebar-browser
+  disabled: true
