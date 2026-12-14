@@ -109,11 +109,12 @@ pub struct MqttTransport {
 
 impl MqttTransport {
     pub async fn connect(cfg: &Config) -> Result<Self, TransportError> {
-        let mut options = MqttOptions::new(
-            format!("mqtt-req-{}", std::process::id()),
-            cfg.mqtt_host.clone(),
-            cfg.mqtt_port,
+        let client_id = caller_client_id(
+            cfg.job_topic.split('/').next().unwrap_or("req"),
+            std::process::id(),
+            crate::mqtt::random_nonce(),
         );
+        let mut options = MqttOptions::new(client_id, cfg.mqtt_host.clone(), cfg.mqtt_port);
         options.set_keep_alive(Duration::from_secs(30));
         options.set_clean_start(true);
         options.set_manual_acks(true);
@@ -146,6 +147,16 @@ impl MqttTransport {
             }
         }
     }
+}
+
+/// The `mqtt-req` caller's MQTT client id.
+///
+/// The old bare `mqtt-req-{pid}` collided between containers that all run as
+/// PID 1. Scope it by topic namespace and add a random suffix, using the same
+/// sanitization rules as the bridge's id.
+pub fn caller_client_id(namespace: &str, pid: u32, nonce: u32) -> String {
+    let sanitized = crate::mqtt::sanitize_client_namespace(namespace);
+    format!("ec-req-{sanitized}-{pid}-{nonce:08x}")
 }
 
 impl Transport for MqttTransport {
@@ -916,4 +927,35 @@ pub async fn main(argv: &[String]) -> i32 {
         return 0;
     }
     async_main(args).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caller_client_id_is_namespace_scoped_and_sanitized() {
+        let coder = caller_client_id("coder", 1, 0xdead_beef);
+        let dsh = caller_client_id("dsh", 1, 0xdead_beef);
+        assert_eq!(coder, "ec-req-coder-1-deadbeef");
+        assert_eq!(dsh, "ec-req-dsh-1-deadbeef");
+        assert_ne!(coder, dsh, "same pid in two namespaces must not collide");
+        assert_ne!(
+            caller_client_id("dsh", 1, 1),
+            caller_client_id("dsh", 1, 2)
+        );
+
+        let long = "a".repeat(90);
+        for namespace in ["dsh strange/#+ns", "", "/leading", long.as_str()] {
+            let id = caller_client_id(namespace, 1, 3);
+            assert!(
+                id.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+                "invalid character in {id}"
+            );
+            assert!(id.len() <= 64, "client id too long: {id}");
+            assert!(id.starts_with("ec-req-"), "{id}");
+        }
+        assert_eq!(caller_client_id("", 1, 0), "ec-req-ns-1-00000000");
+    }
 }

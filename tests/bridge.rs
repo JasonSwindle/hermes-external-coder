@@ -9,16 +9,18 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pi_mqtt_bridge::bridge::{Bridge, Live};
-use pi_mqtt_bridge::client::Client;
+use pi_mqtt_bridge::client::{Client, Message};
 use pi_mqtt_bridge::config::Config;
 use pi_mqtt_bridge::ledger::{now_seconds, JobRow, Ledger};
 use pi_mqtt_bridge::logging::{Level, Logger};
@@ -1943,7 +1945,7 @@ async fn check_incumbent_accepts_a_fresh_retained_heartbeat() {
         json!({"ts": now_seconds(), "state": "idle"}).to_string(),
         true,
     );
-    assert!(bridge.check_incumbent(1000).await);
+    assert!(bridge.check_incumbent(1000).await.expect("probe succeeds"));
     assert_eq!(stub.ack_count(), 1, "the heartbeat must be acked");
     assert!(
         stub.events()
@@ -1972,7 +1974,10 @@ async fn check_incumbent_rejects_a_stale_or_non_retained_heartbeat() {
         true,
     );
     assert!(
-        !stale_bridge.check_incumbent(1000).await,
+        !stale_bridge
+            .check_incumbent(1000)
+            .await
+            .expect("probe succeeds"),
         "a stale heartbeat is not an incumbent"
     );
     assert_eq!(stub.ack_count(), 1);
@@ -1985,7 +1990,10 @@ async fn check_incumbent_rejects_a_stale_or_non_retained_heartbeat() {
         false,
     );
     assert!(
-        !not_retained.check_incumbent(1000).await,
+        !not_retained
+            .check_incumbent(1000)
+            .await
+            .expect("probe succeeds"),
         "a non-retained heartbeat is not an incumbent"
     );
 
@@ -1997,9 +2005,79 @@ async fn check_incumbent_rejects_a_stale_or_non_retained_heartbeat() {
         true,
     );
     assert!(
-        !other_topic.check_incumbent(1000).await,
+        !other_topic
+            .check_incumbent(1000)
+            .await
+            .expect("probe succeeds"),
         "a heartbeat on another topic is not an incumbent"
     );
+}
+
+struct SubscribeFailingClient {
+    inner: StubClient,
+}
+
+impl Client for SubscribeFailingClient {
+    fn publish(
+        &self,
+        topic: String,
+        payload: Vec<u8>,
+        qos: u8,
+        retain: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+        self.inner.publish(topic, payload, qos, retain)
+    }
+
+    fn subscribe(
+        &self,
+        _topic: String,
+        _qos: u8,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+        Box::pin(async { Err::<(), String>("broker unavailable".to_string()) })
+    }
+
+    fn next_message(
+        &self,
+        timeout_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = Option<Message>> + Send + '_>> {
+        self.inner.next_message(timeout_ms)
+    }
+
+    fn ack(&self, message: &Message) {
+        self.inner.ack(message);
+    }
+
+    fn close(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        self.inner.close()
+    }
+}
+
+#[tokio::test]
+async fn check_incumbent_fails_closed_on_timeout_and_subscribe_error() {
+    let root = TempRoot::new("incumbent-errors");
+    root.make_dir("work/proj");
+    root.make_dir("state");
+    let pi_run = root.script("pi-run.sh", "exit 0");
+    let cfg = config(&root, &pi_run);
+    let ledger = Arc::new(Mutex::new(Ledger::open_in_memory().expect("ledger")));
+
+    let stub = StubClient::empty();
+    let timeout_bridge = bridge(cfg.clone(), Arc::clone(&ledger), &stub);
+    let error = timeout_bridge
+        .check_incumbent(10)
+        .await
+        .expect_err("a probe timeout must fail closed");
+    assert!(error.contains("timed out"), "unexpected error: {error}");
+
+    let client: Arc<dyn Client> = Arc::new(SubscribeFailingClient {
+        inner: StubClient::empty(),
+    });
+    let failing_bridge = Arc::new(Bridge::new(Arc::new(cfg), ledger, client));
+    let error = failing_bridge
+        .check_incumbent(10)
+        .await
+        .expect_err("a subscribe error must fail closed");
+    assert!(error.contains("subscribe"), "unexpected error: {error}");
 }
 
 #[tokio::test]

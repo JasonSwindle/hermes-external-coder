@@ -6,9 +6,8 @@
 //! serve. The real client pumps its event loop in its own task, so this module
 //! only has to build the options, subscribe, and hand the client to [`Bridge`].
 
-use std::io::Read;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use rumqttc::v5::MqttOptions;
 use serde_json::json;
@@ -18,7 +17,7 @@ use crate::client::Client;
 use crate::config::{self, Config};
 use crate::ledger::Ledger;
 use crate::logging::Logger;
-use crate::{mqtt, stub};
+use crate::{engine, mqtt, stub};
 
 /// Run `external-coder bridge` with everything after the subcommand. Returns the
 /// process exit code: 0 clean shutdown, 1 config/connect error, 2 usage, 3 a
@@ -72,6 +71,19 @@ pub async fn run(argv: &[String]) -> i32 {
     };
     args.apply(&mut cfg);
 
+    if cfg.harness == "dsh" {
+        // Resolve once in the parent: the bridge's environment holds the
+        // credential or 1Password token, while the dsh child must receive only
+        // DEEPSEEK_API_KEY and never OP_SERVICE_ACCOUNT_TOKEN.
+        match engine::resolve_dsh_deepseek_key() {
+            Ok(key) => cfg.deepseek_api_key = key,
+            Err(error) => {
+                eprintln!("external-coder bridge: {error}");
+                return 1;
+            }
+        }
+    }
+
     let logger = match Logger::new(
         args.log_level.as_deref().unwrap_or(""),
         args.log_format.as_deref().unwrap_or(""),
@@ -105,7 +117,7 @@ pub async fn run(argv: &[String]) -> i32 {
     let client_id = bridge_client_id(
         cfg.job_topic.split('/').next().unwrap_or("bridge"),
         std::process::id(),
-        random_nonce(),
+        mqtt::random_nonce(),
     );
     let mut options = MqttOptions::new(client_id, cfg.mqtt_host.clone(), cfg.mqtt_port);
     options.set_keep_alive(Duration::from_secs(30));
@@ -156,7 +168,24 @@ pub async fn run(argv: &[String]) -> i32 {
     // the old heartbeat to age out is the graceful takeover; `--force` starts
     // over it and leaves the old worker to notice its own staleness.
     let started = Instant::now();
-    let mut incumbent = bridge.check_incumbent(1000).await;
+    let mut incumbent = match bridge.check_incumbent(1000).await {
+        Ok(present) => present,
+        Err(error) => {
+            if args.force {
+                bridge.log.warning(&format!(
+                    "incumbent heartbeat probe failed ({error}); starting anyway (--force)"
+                ));
+                false
+            } else {
+                bridge.log.error(&format!(
+                    "refusing to start: incumbent heartbeat probe failed: {error}; \
+                     pass --force to start anyway"
+                ));
+                bridge.log.info_action("refused:heartbeat", None, &[]);
+                return 3;
+            }
+        }
+    };
     if incumbent {
         if args.force {
             bridge
@@ -167,7 +196,17 @@ pub async fn run(argv: &[String]) -> i32 {
             let deadline = started + Duration::from_secs_f64(budget.min(86_400.0));
             while incumbent && Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                incumbent = bridge.check_incumbent(1000).await;
+                incumbent = match bridge.check_incumbent(1000).await {
+                    Ok(present) => present,
+                    Err(error) => {
+                        bridge.log.error(&format!(
+                            "refusing to start: incumbent heartbeat probe failed: {error}; \
+                             pass --force to start anyway"
+                        ));
+                        bridge.log.info_action("refused:heartbeat", None, &[]);
+                        return 3;
+                    }
+                };
             }
             if incumbent {
                 bridge.log.info_action("refused:heartbeat", None, &[]);
@@ -208,35 +247,8 @@ pub async fn run(argv: &[String]) -> i32 {
 /// - new: `ec-bridge-{namespace}-{pid}-{8-hex random}`, with the namespace
 ///   sanitized to `[A-Za-z0-9_-]` and capped at 24 characters.
 pub fn bridge_client_id(namespace: &str, pid: u32, nonce: u32) -> String {
-    let mut sanitized: String = namespace
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
-                character
-            } else {
-                '-'
-            }
-        })
-        .take(24)
-        .collect();
-    if sanitized.is_empty() {
-        sanitized.push_str("ns");
-    }
+    let sanitized = mqtt::sanitize_client_namespace(namespace);
     format!("ec-bridge-{sanitized}-{pid}-{nonce:08x}")
-}
-
-fn random_nonce() -> u32 {
-    let mut bytes = [0_u8; 4];
-    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
-        if file.read_exact(&mut bytes).is_ok() {
-            return u32::from_le_bytes(bytes);
-        }
-    }
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos() as u64)
-        .unwrap_or(0);
-    (nanos as u32) ^ ((nanos >> 32) as u32) ^ std::process::id()
 }
 
 /// The deterministic in-process path used by tests and the smoke run.

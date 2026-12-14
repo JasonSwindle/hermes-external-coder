@@ -1057,40 +1057,49 @@ impl Bridge {
         );
     }
 
-    /// True when the retained heartbeat on `cfg.heartbeat_topic` is younger than
-    /// `heartbeat_stale_s`. A message that is not retained, is on another topic, is
-    /// not JSON, or has no finite `ts` is not an incumbent.
-    pub async fn check_incumbent(&self, timeout_ms: u64) -> bool {
+    /// Probe the retained heartbeat on `cfg.heartbeat_topic`.
+    ///
+    /// Returns `Ok(true)` when a fresh retained heartbeat holds the topic,
+    /// `Ok(false)` when a received heartbeat is stale, non-retained, on another
+    /// topic, malformed, or has no finite `ts`, and `Err` when the probe could
+    /// not reach a decision (subscribe error or no message before timeout).
+    /// Callers must treat `Err` as an incumbent being present: failing closed is
+    /// what stops a broken broker from letting a second bridge start.
+    pub async fn check_incumbent(&self, timeout_ms: u64) -> Result<bool, String> {
         if let Err(error) = self
             .client
             .subscribe(self.cfg.heartbeat_topic.clone(), 1)
             .await
         {
-            self.log.warning(&format!(
+            let message = format!(
                 "mqtt: subscribe {}: {error}",
                 self.cfg.heartbeat_topic
-            ));
-            return false;
+            );
+            self.log.warning(&message);
+            return Err(message);
         }
         let Some(message) = self.client.next_message(timeout_ms).await else {
-            return false;
+            return Err(format!(
+                "timed out after {timeout_ms}ms waiting for a retained heartbeat on {}",
+                self.cfg.heartbeat_topic
+            ));
         };
         // The retained heartbeat is a status replay, not work: ack it either way.
         self.client.ack(&message);
         if message.topic != self.cfg.heartbeat_topic || !message.retained {
-            return false;
+            return Ok(false);
         }
         let Ok(value) = serde_json::from_slice::<Value>(&message.payload) else {
-            return false;
+            return Ok(false);
         };
         let Some(ts) = value.get("ts").and_then(Value::as_f64) else {
-            return false;
+            return Ok(false);
         };
         if !ts.is_finite() {
-            return false;
+            return Ok(false);
         }
         // A future timestamp is a clock skew, not a stale incumbent.
-        ledger::now_seconds() - ts < self.cfg.heartbeat_stale_s
+        Ok(ledger::now_seconds() - ts < self.cfg.heartbeat_stale_s)
     }
 
     pub async fn heartbeat_loop(self: Arc<Self>) {

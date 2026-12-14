@@ -4,9 +4,10 @@
 //! the caller can subscribe immediately without parking the packet pump.
 
 use std::future::Future;
+use std::io::Read;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rumqttc::v5::mqttbytes::QoS;
 use rumqttc::v5::{AsyncClient, Event, Incoming, MqttOptions};
@@ -15,6 +16,45 @@ use tokio::sync::oneshot;
 use tokio::sync::Mutex;
 
 use crate::client::{Client, Message};
+
+/// Sanitize the namespace component of an MQTT client id.
+///
+/// MQTT 3.1.1/5 brokers accept client ids up to 64 characters; keep to a
+/// conservative `[A-Za-z0-9_-]` alphabet, cap the namespace at 24 characters,
+/// and never return an empty component.
+pub fn sanitize_client_namespace(namespace: &str) -> String {
+    let mut sanitized: String = namespace
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
+                character
+            } else {
+                '-'
+            }
+        })
+        .take(24)
+        .collect();
+    if sanitized.is_empty() {
+        sanitized.push_str("ns");
+    }
+    sanitized
+}
+
+/// A per-process random suffix for MQTT client ids, so two processes that
+/// share a pid across containers still get distinct ids.
+pub fn random_nonce() -> u32 {
+    let mut bytes = [0_u8; 4];
+    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+        if file.read_exact(&mut bytes).is_ok() {
+            return u32::from_le_bytes(bytes);
+        }
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    (nanos as u32) ^ ((nanos >> 32) as u32) ^ std::process::id()
+}
 
 pub struct MqttClient {
     client: AsyncClient,
