@@ -25,6 +25,8 @@ const MANIFEST_NAMES: &[&str] = &[
 
 const FOREIGN_SUFFIXES: &[&str] = &[".py", ".ts", ".js", ".go"];
 
+const BUILD_ARTIFACT_DIRS: &[&str] = &["node_modules", "dist", ".astro"];
+
 fn collect_files(dir: &Path, skip_vendor: bool, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else { return; };
     for entry in entries.flatten() {
@@ -35,7 +37,11 @@ fn collect_files(dir: &Path, skip_vendor: bool, out: &mut Vec<PathBuf>) {
         }
         let Ok(file_type) = entry.file_type() else { continue; };
         if file_type.is_dir() {
-            if name.as_ref() == "target" || (skip_vendor && name.as_ref() == "vendor") {
+            let name_str: &str = name.as_ref();
+            if name_str == "target"
+                || BUILD_ARTIFACT_DIRS.contains(&name_str)
+                || (skip_vendor && name_str == "vendor")
+            {
                 continue;
             }
             collect_files(&entry.path(), skip_vendor, out);
@@ -64,6 +70,51 @@ fn is_foreign_source(name: &str) -> bool {
 
 fn is_under_vendor(relative: &str) -> bool {
     relative.split('/').any(|component| component == "vendor")
+}
+
+fn is_docs_allowed_manifest(relative: &str) -> bool {
+    relative == "docs/package.json" || relative == "docs/pnpm-lock.yaml"
+}
+
+fn is_docs_allowed_source(relative: &str, name: &str) -> bool {
+    if relative.starts_with("docs/scripts/") && name.ends_with(".py") {
+        return true;
+    }
+    let under_docs_src = relative.starts_with("docs/src/");
+    let directly_under_docs = relative
+        .strip_prefix("docs/")
+        .is_some_and(|rest| !rest.contains('/'));
+    (under_docs_src || directly_under_docs)
+        && [".ts", ".mjs", ".js"].iter().any(|suffix| name.ends_with(suffix))
+}
+
+fn path_violations(relative: &str, name: &str, shipped: &BTreeSet<String>) -> Vec<String> {
+    let mut violations = Vec::new();
+
+    if is_manifest(name) {
+        // A second-language manifest is never product code; a harness manifest belongs in
+        // `scripts/`, not at the root. Under `docs/`, only the site manifest is allowed.
+        let manifest_allowed =
+            relative.split('/').next() == Some("scripts") || is_docs_allowed_manifest(relative);
+        if !manifest_allowed {
+            violations.push(format!("manifest: `{}`", relative));
+        }
+    }
+
+    if is_foreign_source(name)
+        && !is_reference_dir(relative)
+        && !is_docs_allowed_source(relative, name)
+    {
+        if is_under_vendor(relative) {
+            if shipped.contains(name) {
+                violations.push(format!("vendored copy of our own source: `{}`", relative));
+            }
+        } else {
+            violations.push(format!("foreign source: `{}`", relative));
+        }
+    }
+
+    violations
 }
 
 #[test]
@@ -105,24 +156,7 @@ fn repo_root_carries_one_language_only() {
         };
         let relative = relative_path(root, path);
 
-        if is_manifest(&name) {
-            // A second-language manifest is never product code; a harness manifest belongs in
-            // `scripts/`, not at the root.
-            let manifest_allowed = relative.split('/').next() == Some("scripts");
-            if !manifest_allowed {
-                violations.push(format!("manifest: `{}`", relative));
-            }
-        }
-
-        if is_foreign_source(&name) && !is_reference_dir(&relative) {
-            if is_under_vendor(&relative) {
-                if shipped.contains(&name) {
-                    violations.push(format!("vendored copy of our own source: `{}`", relative));
-                }
-            } else {
-                violations.push(format!("foreign source: `{}`", relative));
-            }
-        }
+        violations.extend(path_violations(&relative, &name, &shipped));
     }
 
     violations.sort();
@@ -130,5 +164,40 @@ fn repo_root_carries_one_language_only() {
         violations.is_empty(),
         "one binary, one language violated:\n{}",
         violations.join("\n")
+    );
+}
+
+#[test]
+fn docs_tooling_exception_does_not_widen() {
+    let shipped = BTreeSet::new();
+
+    assert!(path_violations("docs/scripts/docs-check.py", "docs-check.py", &shipped).is_empty());
+    assert!(path_violations("docs/package.json", "package.json", &shipped).is_empty());
+    assert!(
+        path_violations("docs/src/content.config.ts", "content.config.ts", &shipped).is_empty()
+    );
+    assert!(
+        path_violations("docs/astro.config.mjs", "astro.config.mjs", &shipped).is_empty()
+    );
+
+    assert_eq!(
+        path_violations("docs/stray.py", "stray.py", &shipped),
+        vec!["foreign source: `docs/stray.py`".to_string()]
+    );
+    assert_eq!(
+        path_violations("stray.py", "stray.py", &shipped),
+        vec!["foreign source: `stray.py`".to_string()]
+    );
+    assert_eq!(
+        path_violations("docs/sub/package.json", "package.json", &shipped),
+        vec!["manifest: `docs/sub/package.json`".to_string()]
+    );
+    assert_eq!(
+        path_violations("docs/scripts/tool.ts", "tool.ts", &shipped),
+        vec!["foreign source: `docs/scripts/tool.ts`".to_string()]
+    );
+    assert_eq!(
+        path_violations("docs/sub/content.config.ts", "content.config.ts", &shipped),
+        vec!["foreign source: `docs/sub/content.config.ts`".to_string()]
     );
 }
