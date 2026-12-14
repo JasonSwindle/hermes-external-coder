@@ -32,6 +32,8 @@ use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Number, Value};
 
+use crate::harness::{self, StdinMode, StreamKind};
+
 // ---------------------------------------------------------------------------
 // Contract constants (mirroring the v4/v5 defaults)
 
@@ -334,31 +336,6 @@ fn parse_timeout(text: &str) -> Option<i64> {
 
 // ---------------------------------------------------------------------------
 // Event state machine
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Harness {
-    Pi,
-    Dsh,
-}
-
-impl Harness {
-    fn from_env() -> Self {
-        match env_nonempty("HARNESS")
-            .map(|value| value.trim().to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("dsh") => Harness::Dsh,
-            _ => Harness::Pi,
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Harness::Pi => "pi",
-            Harness::Dsh => "dsh",
-        }
-    }
-}
 
 fn reason_kind(value: &Value) -> Option<String> {
     match value {
@@ -728,13 +705,14 @@ impl State {
         false
     }
 
-    fn ingest_for(&mut self, harness: Harness, event: &Value) -> bool {
-        match harness {
-            Harness::Pi => self.ingest(event),
-            Harness::Dsh => {
+    fn ingest_for(&mut self, stream: StreamKind, event: &Value) -> bool {
+        match stream {
+            StreamKind::PiJsonl => self.ingest(event),
+            StreamKind::DshNdjson => {
                 self.ingest_dsh(event);
                 false
             }
+            StreamKind::Raw => false,
         }
     }
 
@@ -901,14 +879,18 @@ fn dsh_verdict(state: &State) -> i32 {
     6
 }
 
-fn verdict_for(harness: Harness, state: &State) -> i32 {
-    match harness {
-        Harness::Pi => verdict(state),
-        Harness::Dsh => dsh_verdict(state),
+fn verdict_for(stream: StreamKind, state: &State) -> i32 {
+    match stream {
+        StreamKind::PiJsonl => verdict(state),
+        StreamKind::DshNdjson => dsh_verdict(state),
+        StreamKind::Raw => 0,
     }
 }
 
-fn fold_stream_data(state: &mut State, harness: Harness, data: &[u8]) {
+fn fold_stream_data(state: &mut State, stream: StreamKind, data: &[u8]) {
+    if stream == StreamKind::Raw {
+        return;
+    }
     for raw in data.split(|byte| *byte == b'\n') {
         let raw = trim_ascii(raw);
         if raw.is_empty() {
@@ -919,22 +901,27 @@ fn fold_stream_data(state: &mut State, harness: Harness, data: &[u8]) {
             Err(_) => continue,
         };
         if event.is_object() {
-            state.ingest_for(harness, &event);
+            state.ingest_for(stream, &event);
         }
     }
 }
 
-fn read_stream_for(path: &Path, harness: Harness) -> State {
+fn read_stream_for(path: &Path, stream: StreamKind) -> State {
     let mut state = State::new();
     let data = match fs::read(path) {
         Ok(data) => data,
         Err(_) => return state,
     };
-    fold_stream_data(&mut state, harness, &data);
+    if stream == StreamKind::Raw {
+        state.last_text = Some(String::from_utf8_lossy(&data).into_owned());
+        state.stop_reason = Some("completed".to_string());
+        return state;
+    }
+    fold_stream_data(&mut state, stream, &data);
     state
 }
 
-fn detect_stream_harness(data: &[u8]) -> Harness {
+fn detect_stream_harness(data: &[u8]) -> StreamKind {
     for raw in data.split(|byte| *byte == b'\n') {
         let raw = trim_ascii(raw);
         if raw.is_empty() {
@@ -946,18 +933,18 @@ fn detect_stream_harness(data: &[u8]) -> Harness {
         let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
         match kind {
             "final" | "text" | "thinking" | "tool_call" | "tool_result" => {
-                return Harness::Dsh;
+                return StreamKind::DshNdjson;
             }
-            "status" if event.get("phase").is_some() => return Harness::Dsh,
-            "session" if event.get("sessionId").is_some() => return Harness::Dsh,
+            "status" if event.get("phase").is_some() => return StreamKind::DshNdjson,
+            "session" if event.get("sessionId").is_some() => return StreamKind::DshNdjson,
             "session" | "message_update" | "message_end" | "turn_end"
             | "tool_execution_start" | "tool_execution_end" | "agent_settled" => {
-                return Harness::Pi;
+                return StreamKind::PiJsonl;
             }
             _ => {}
         }
     }
-    Harness::Pi
+    StreamKind::PiJsonl
 }
 
 // ---------------------------------------------------------------------------
@@ -1160,7 +1147,7 @@ fn safe_punct(character: char) -> bool {
 
 struct StreamReader {
     state: State,
-    harness: Harness,
+    stream: StreamKind,
     status: PathBuf,
     model: String,
     session_mode: String,
@@ -1179,12 +1166,12 @@ impl StreamReader {
         session_mode: String,
         started: String,
         start_epoch: f64,
-        harness: Harness,
+        stream: StreamKind,
     ) -> io::Result<Self> {
         let out = OpenOptions::new().create(true).append(true).open(&jsonl)?;
         Ok(Self {
             state: State::new(),
-            harness,
+            stream,
             status,
             model,
             session_mode,
@@ -1218,6 +1205,12 @@ impl StreamReader {
     }
 
     fn handle(&mut self, raw: &[u8]) -> io::Result<bool> {
+        if self.stream == StreamKind::Raw {
+            self.out.write_all(raw)?;
+            self.out.write_all(b"\n")?;
+            self.out.flush()?;
+            return Ok(false);
+        }
         let mut end = raw.len();
         while end > 0 && raw[end - 1] == b'\r' {
             end -= 1;
@@ -1234,7 +1227,7 @@ impl StreamReader {
             Err(_) => return Ok(false),
         };
         if event.is_object() {
-            Ok(self.state.ingest_for(self.harness, &event))
+            Ok(self.state.ingest_for(self.stream, &event))
         } else {
             Ok(false)
         }
@@ -1966,7 +1959,9 @@ struct RunConfig {
     prog: String,
     pi_bin: PathBuf,
     pi_args: Vec<String>,
-    harness: Harness,
+    stream: StreamKind,
+    stdin: StdinMode,
+    module_name: String,
     task: String,
     model: String,
     session_mode: String,
@@ -2057,7 +2052,7 @@ fn run_locked(cfg: &RunConfig) -> RunResult<i32> {
         cfg.session_mode.clone(),
         started_iso,
         start_epoch,
-        cfg.harness,
+        cfg.stream,
     )
     .map_err(|error| {
         diag_error(
@@ -2084,11 +2079,11 @@ fn run_locked(cfg: &RunConfig) -> RunResult<i32> {
             )
         })?;
 
-    let dsh = cfg.harness == Harness::Dsh;
+    let task_stdin = cfg.stdin == StdinMode::Task;
     let mut command = Command::new(&cfg.pi_bin);
     command
         .args(&cfg.pi_args)
-        .stdin(if dsh {
+        .stdin(if task_stdin {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -2128,7 +2123,7 @@ fn run_locked(cfg: &RunConfig) -> RunResult<i32> {
             127
         }
         Ok(mut spawned) => {
-            if dsh {
+            if task_stdin {
                 if let Some(mut stdin) = spawned.stdin.take() {
                     if let Err(error) = stdin.write_all(cfg.task.as_bytes()) {
                         diag_note(
@@ -2285,14 +2280,14 @@ fn run_locked(cfg: &RunConfig) -> RunResult<i32> {
 
     let end_epoch = now_epoch();
     let (changed, git_ok) = measure_changes(&cfg.project, &cfg.diag, &cfg.prog);
-    let state = read_stream_for(&cfg.jsonl, cfg.harness);
+    let state = read_stream_for(&cfg.jsonl, cfg.stream);
     let text = state.last_text.clone().unwrap_or_default();
-    let verdict_code = verdict_for(cfg.harness, &state);
+    let verdict_code = verdict_for(cfg.stream, &state);
     let seconds = round_digits(end_epoch - start_epoch, 3);
     let model_name = state.model_name(&cfg.model);
-    let cost = match cfg.harness {
-        Harness::Pi => state.cost,
-        Harness::Dsh => dsh_cost_usd(&model_name, &state.usage),
+    let cost = match cfg.stream {
+        StreamKind::DshNdjson => dsh_cost_usd(&model_name, &state.usage),
+        StreamKind::PiJsonl | StreamKind::Raw => state.cost,
     };
     let evidence = if !changed.is_empty() {
         "git"
@@ -2380,7 +2375,7 @@ fn run_locked(cfg: &RunConfig) -> RunResult<i32> {
         verdict_code,
         state.aborted,
         state.stop_reason.as_deref().unwrap_or("-"),
-        cfg.harness.name(),
+        &cfg.module_name,
         &reader_rc,
         text_chars,
         changed.len(),
@@ -2422,24 +2417,71 @@ fn cmd_run(project: &str, task_src: &str, dry: bool, prog: &str) -> RunResult<i3
         return Err(Die::new(2, format!("no such project dir: {project}")));
     }
     let project = absolute_path(project);
-    let harness = Harness::from_env();
-    let pi_bin = if harness == Harness::Dsh {
-        PathBuf::from("dsh")
+    let selected = std::env::var("HARNESS")
+        .map(|value| value.trim().to_string())
+        .unwrap_or_default();
+    let builtin_pi = selected.is_empty() || selected.eq_ignore_ascii_case("pi");
+    let manifest: Option<harness::Manifest> = if builtin_pi {
+        None
     } else {
-        let pi_bin = PathBuf::from(env_default("PI_BIN", DEFAULT_PI_BIN));
-        if !is_executable(&pi_bin) {
-            return Err(Die::new(
-                2,
-                format!("pi not executable at {}", pi_bin.display()),
-            ));
+        let outcome = harness::load_env();
+        if !outcome.errors.is_empty() {
+            return Err(Die::new(2, outcome.errors.join("\n")));
         }
-        pi_bin
+        let found = outcome
+            .manifests
+            .iter()
+            .find(|manifest| manifest.name == selected)
+            .cloned();
+        match found {
+            Some(manifest) => Some(manifest),
+            None => {
+                let names = harness::harness_names(&outcome);
+                let discovered = if names.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    names.join(", ")
+                };
+                return Err(Die::new(
+                    3,
+                    format!(
+                        "unknown harness module \"{selected}\"; discovered modules: {discovered}"
+                    ),
+                ));
+            }
+        }
+    };
+    let stream = manifest
+        .as_ref()
+        .map(|manifest| manifest.stream)
+        .unwrap_or(StreamKind::PiJsonl);
+    let stdin = manifest
+        .as_ref()
+        .map(|manifest| manifest.stdin)
+        .unwrap_or(StdinMode::None);
+    let module_name = manifest
+        .as_ref()
+        .map(|manifest| manifest.name.clone())
+        .unwrap_or_else(|| "pi".to_string());
+    let pi_bin = match &manifest {
+        Some(manifest) => PathBuf::from(manifest.command.as_str()),
+        None => {
+            let pi_bin = PathBuf::from(env_default("PI_BIN", DEFAULT_PI_BIN));
+            if !is_executable(&pi_bin) {
+                return Err(Die::new(
+                    2,
+                    format!("pi not executable at {}", pi_bin.display()),
+                ));
+            }
+            pi_bin
+        }
     };
 
-    let model = if harness == Harness::Dsh {
-        DEFAULT_DSH_MODEL.to_string()
+    let placeholder_model = env_default("PI_MODEL", DEFAULT_MODEL);
+    let model = if stream == StreamKind::DshNdjson {
+        env_default("PI_MODEL", DEFAULT_DSH_MODEL)
     } else {
-        env_default("PI_MODEL", DEFAULT_MODEL)
+        placeholder_model.clone()
     };
     let hermes_env = env_default("HERMES_ENV", DEFAULT_HERMES_ENV);
     let key_ref = env_default("PI_KEY_OP_REF", DEFAULT_KEY_REF);
@@ -2501,41 +2543,41 @@ fn cmd_run(project: &str, task_src: &str, dry: bool, prog: &str) -> RunResult<i3
     let diag = logdir.join(format!("pi-{stamp}.diag"));
     let runjson = logdir.join(format!("pi-{stamp}.run.json"));
 
-    let mut pi_args = if harness == Harness::Dsh {
+    let pi_args = if let Some(manifest) = &manifest {
         let preset = env_nonempty("DSH_PERMISSION_MODE")
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| "workspace-write".to_string());
-        vec![
-            "--profile".to_string(),
-            "headless".to_string(),
-            "--json".to_string(),
-            "--permission-mode".to_string(),
-            preset,
-            "-".to_string(),
-        ]
+        harness::resolve_argv(
+            manifest,
+            &task,
+            &project,
+            &placeholder_model,
+            &preset,
+            &tools_env,
+        )
+        .map_err(|message| Die::new(2, message))?
     } else {
-        vec![
+        let mut args = vec![
             "-p".to_string(),
             task.clone(),
             "--mode".to_string(),
             "json".to_string(),
             "--model".to_string(),
             model.clone(),
-        ]
-    };
-    if harness == Harness::Pi {
+        ];
         if !tools_env.is_empty() {
-            pi_args.push("--tools".to_string());
-            pi_args.push(tools_env.clone());
+            args.push("--tools".to_string());
+            args.push(tools_env.clone());
         }
         if session_mode == "resume" || session_mode == "persist" {
-            pi_args.push("--session-id".to_string());
-            pi_args.push(requested_session.clone());
+            args.push("--session-id".to_string());
+            args.push(requested_session.clone());
         } else {
-            pi_args.push("--no-session".to_string());
+            args.push("--no-session".to_string());
         }
-    }
+        args
+    };
 
     if dry {
         let mut command_line = String::new();
@@ -2592,14 +2634,15 @@ fn cmd_run(project: &str, task_src: &str, dry: bool, prog: &str) -> RunResult<i3
     // The dsh engine instead requires its credential directly from the environment.
     let mut deepseek_key = None;
     let mut op_token = None;
-    if harness == Harness::Dsh {
+    if stream == StreamKind::DshNdjson {
         if env_nonempty("DEEPSEEK_API_KEY").is_none() {
             return Err(Die::new(
                 3,
-                "HARNESS=dsh requires DEEPSEEK_API_KEY in the environment".to_string(),
+                format!("HARNESS={module_name} requires DEEPSEEK_API_KEY in the environment"),
             ));
         }
-    } else if model.split('/').next().unwrap_or("") == "deepseek"
+    } else if stream == StreamKind::PiJsonl
+        && model.split('/').next().unwrap_or("") == "deepseek"
         && env_nonempty("DEEPSEEK_API_KEY").is_none()
     {
         let mut token = env_nonempty("OP_SERVICE_ACCOUNT_TOKEN");
@@ -2657,7 +2700,9 @@ fn cmd_run(project: &str, task_src: &str, dry: bool, prog: &str) -> RunResult<i3
         prog: prog.to_string(),
         pi_bin,
         pi_args,
-        harness,
+        stream,
+        stdin,
+        module_name,
         task,
         model,
         session_mode,
@@ -2706,7 +2751,7 @@ mod tests {
     fn fold(events: &[Value]) -> State {
         let mut state = State::new();
         for event in events {
-            state.ingest_for(Harness::Dsh, event);
+            state.ingest_for(StreamKind::DshNdjson, event);
         }
         state
     }
@@ -2761,7 +2806,7 @@ mod tests {
         assert!(state.final_seen);
         assert_eq!(state.final_kind.as_deref(), Some("completed"));
         assert!(!state.aborted);
-        assert_eq!(verdict_for(Harness::Dsh, &state), 0);
+        assert_eq!(verdict_for(StreamKind::DshNdjson, &state), 0);
     }
 
     #[test]
@@ -2849,10 +2894,10 @@ mod tests {
     #[test]
     fn pi_verdict_is_unchanged() {
         let state = State::new();
-        assert_eq!(verdict_for(Harness::Pi, &state), 0);
+        assert_eq!(verdict_for(StreamKind::PiJsonl, &state), 0);
         let mut aborted = State::new();
         aborted.aborted = true;
-        assert_eq!(verdict_for(Harness::Pi, &aborted), 9);
+        assert_eq!(verdict_for(StreamKind::PiJsonl, &aborted), 9);
     }
 
     #[test]
@@ -2881,7 +2926,7 @@ mod tests {
         // /opt/data/cache/scratch/dsh-probe/out.jsonl, copied into tests/fixtures.
         let data = include_bytes!("../tests/fixtures/dsh-probe-ready.jsonl");
         let harness = detect_stream_harness(data);
-        assert!(harness == Harness::Dsh);
+        assert!(harness == StreamKind::DshNdjson);
         let mut state = State::new();
         fold_stream_data(&mut state, harness, data);
         assert_eq!(state.last_text.as_deref(), Some("READY"));
@@ -2897,7 +2942,7 @@ mod tests {
         // /opt/data/cache/scratch/dsh-card1-out.jsonl is the card-1 authoring run.
         let data = include_bytes!("../tests/fixtures/dsh-card1-out.jsonl");
         let harness = detect_stream_harness(data);
-        assert!(harness == Harness::Dsh);
+        assert!(harness == StreamKind::DshNdjson);
         let mut state = State::new();
         fold_stream_data(&mut state, harness, data);
         let text = state.last_text.as_deref().unwrap_or("");

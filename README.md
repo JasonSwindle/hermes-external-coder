@@ -238,6 +238,17 @@ Read once at startup. Missing host/port is a readable error and exit 1.
 | `INVALID_RESULT_TOPIC` | `{TOPIC_NS}/results/invalid` | receipts whose payload gave no usable job id |
 | `HEARTBEAT_TOPIC` | `{TOPIC_NS}/worker/status` | retained idle/busy status and the incumbent probe |
 
+### Harness modules
+
+Harness modules are TOML manifests loaded from `HARNESS_DIR` (default
+`/etc/external-coder/harnesses`). `HARNESS` selects a module by name; unset
+(or `pi`) selects the built-in `pi`, which is implemented in code and is **not**
+a TOML manifest. `docker/harnesses/dsh.toml` ships the dsh module.
+`external-coder harness list [--json]` lists manifest modules. Known argv
+placeholders are `{perms}`, `{model}`, `{task}` (`stdin = "none"` only),
+`{tools}` (`stream = "pi-jsonl"` only), and `{project}`; placeholders are whole
+argv elements and are never split or interpolated.
+
 ## Behaviour
 
 1. Connect over MQTT v5 with clean start and session expiry 0; subscribe

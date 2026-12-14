@@ -136,9 +136,10 @@ pub struct Config {
     pub pi_run: String,
     pub pi_bin: String,
     pub pi_model: String,
-    /// Engine selector: `dsh` runs DeepSeek Harness, anything else keeps pi.
+    /// Selected harness module name from `HARNESS` (trimmed/lowercased; unset or
+    /// empty selects the built-in `pi` module).
     pub harness: String,
-    /// Permission preset passed to `dsh --permission-mode`.
+    /// Permission preset supplied to harness modules via `{perms}`.
     pub dsh_permission_mode: String,
     /// DeepSeek Harness credential, forwarded to the run subcommand.
     pub deepseek_api_key: String,

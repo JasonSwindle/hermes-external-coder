@@ -1,0 +1,7 @@
+schema = 1
+name = "stub"
+command = "stub"
+argv = ["--task", "{task}"]
+stdin = "none"
+stream = "raw"
+capabilities = { echo = true, fixture = "third" }
