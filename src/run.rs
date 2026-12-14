@@ -334,6 +334,43 @@ fn parse_timeout(text: &str) -> Option<i64> {
 // ---------------------------------------------------------------------------
 // Event state machine
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Harness {
+    Pi,
+    Dsh,
+}
+
+impl Harness {
+    fn from_env() -> Self {
+        match env_nonempty("HARNESS")
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("dsh") => Harness::Dsh,
+            _ => Harness::Pi,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Harness::Pi => "pi",
+            Harness::Dsh => "dsh",
+        }
+    }
+}
+
+fn reason_kind(value: &Value) -> Option<String> {
+    match value {
+        Value::Object(object) => object
+            .get("kind")
+            .and_then(Value::as_str)
+            .filter(|kind| !kind.is_empty())
+            .map(str::to_string),
+        Value::String(kind) if !kind.is_empty() => Some(kind.clone()),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[allow(non_snake_case)]
 struct Usage {
@@ -469,6 +506,8 @@ struct State {
     stop_reason: Option<String>,
     last_tool: Option<String>,
     last_tool_ok: Option<bool>,
+    final_seen: bool,
+    final_kind: Option<String>,
 }
 
 impl Default for State {
@@ -488,6 +527,8 @@ impl Default for State {
             stop_reason: None,
             last_tool: None,
             last_tool_ok: None,
+            final_seen: false,
+            final_kind: None,
         }
     }
 }
@@ -644,6 +685,133 @@ impl State {
         false
     }
 
+    fn ingest_for(&mut self, harness: Harness, event: &Value) -> bool {
+        match harness {
+            Harness::Pi => self.ingest(event),
+            Harness::Dsh => {
+                self.ingest_dsh(event);
+                false
+            }
+        }
+    }
+
+    /// Fold one `dsh --json` event into the same state the pi path records.
+    fn ingest_dsh(&mut self, event: &Value) {
+        let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "session" => {
+                if let Some(id) = event.get("sessionId").and_then(Value::as_str) {
+                    if !id.is_empty() {
+                        self.session_id = id.to_string();
+                    }
+                }
+            }
+            "status" => {
+                let phase = event.get("phase").and_then(Value::as_str).unwrap_or("");
+                match phase {
+                    "turn_start" => {
+                        self.stop_reason = None;
+                        self.aborted = false;
+                    }
+                    "turn_end" => {
+                        self.turns += 1;
+                        if let Some(reason) = event.get("reason") {
+                            if let Some(kind) = reason_kind(reason) {
+                                self.stop_reason = Some(kind);
+                            }
+                        }
+                    }
+                    "step_end" => {
+                        if let Some(Value::Object(usage)) = event.get("usage") {
+                            for (source, target) in [
+                                ("inputTokens", "input"),
+                                ("outputTokens", "output"),
+                                ("cacheReadTokens", "cacheRead"),
+                                ("cacheWriteTokens", "cacheWrite"),
+                                ("reasoningTokens", "reasoning"),
+                                ("totalTokens", "totalTokens"),
+                            ] {
+                                if let Some(value) = usage.get(source) {
+                                    self.usage.add(target, value);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "text" => {
+                if let Some(text) = event.get("text").and_then(Value::as_str) {
+                    if !text.is_empty() {
+                        self.last_text = Some(text.to_string());
+                        self.stream_text = text.to_string();
+                    }
+                }
+            }
+            "thinking" => {}
+            "tool_call" => {
+                let name = event
+                    .get("tool")
+                    .filter(|value| truthy(Some(*value)))
+                    .and_then(Value::as_str)
+                    .unwrap_or("?")
+                    .to_string();
+                self.tools.increment(&name);
+                self.last_tool = Some(name.clone());
+                self.last_tool_ok = None;
+                let input = event.get("input").unwrap_or(&Value::Null);
+                if EDIT_TOOLS.contains(&name.as_str()) && input.is_object() {
+                    let path = input
+                        .get("path")
+                        .filter(|value| truthy(Some(*value)))
+                        .or_else(|| {
+                            input
+                                .get("file_path")
+                                .filter(|value| truthy(Some(*value)))
+                        });
+                    if let Some(Value::String(path)) = path {
+                        if !path.is_empty() && !self.edited.contains(path) {
+                            self.edited.push(path.clone());
+                        }
+                    }
+                }
+            }
+            "tool_result" => {
+                if let Some(name) = event
+                    .get("tool")
+                    .filter(|value| truthy(Some(*value)))
+                    .and_then(Value::as_str)
+                {
+                    self.last_tool = Some(name.to_string());
+                }
+                let ok = match event.get("status").and_then(Value::as_str) {
+                    Some(status) => status != "error" && status != "failed",
+                    None => !truthy(event.get("error")),
+                };
+                self.last_tool_ok = Some(ok);
+            }
+            "final" => {
+                if let Some(id) = event.get("sessionId").and_then(Value::as_str) {
+                    if !id.is_empty() {
+                        self.session_id = id.to_string();
+                    }
+                }
+                self.final_seen = true;
+                let kind = event.get("reason").and_then(reason_kind);
+                self.final_kind = kind.clone();
+                self.aborted = kind.as_deref() == Some("aborted");
+                self.stop_reason = kind;
+                let text = event
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                self.last_text = Some(text.to_string());
+                self.stream_text = text.to_string();
+            }
+            _ => {}
+        }
+    }
+
     fn stop_from(&mut self, message: &Value) {
         if let Some(reason) = message.get("stopReason").and_then(Value::as_str) {
             if !reason.is_empty() && reason != "pending" {
@@ -680,12 +848,24 @@ fn verdict(state: &State) -> i32 {
     0
 }
 
-fn read_stream(path: &Path) -> State {
-    let mut state = State::new();
-    let data = match fs::read(path) {
-        Ok(data) => data,
-        Err(_) => return state,
-    };
+fn dsh_verdict(state: &State) -> i32 {
+    if state.aborted || state.final_kind.as_deref() == Some("aborted") {
+        return 9;
+    }
+    if state.final_seen && state.final_kind.as_deref() == Some("completed") {
+        return 0;
+    }
+    6
+}
+
+fn verdict_for(harness: Harness, state: &State) -> i32 {
+    match harness {
+        Harness::Pi => verdict(state),
+        Harness::Dsh => dsh_verdict(state),
+    }
+}
+
+fn fold_stream_data(state: &mut State, harness: Harness, data: &[u8]) {
     for raw in data.split(|byte| *byte == b'\n') {
         let raw = trim_ascii(raw);
         if raw.is_empty() {
@@ -696,10 +876,45 @@ fn read_stream(path: &Path) -> State {
             Err(_) => continue,
         };
         if event.is_object() {
-            state.ingest(&event);
+            state.ingest_for(harness, &event);
         }
     }
+}
+
+fn read_stream_for(path: &Path, harness: Harness) -> State {
+    let mut state = State::new();
+    let data = match fs::read(path) {
+        Ok(data) => data,
+        Err(_) => return state,
+    };
+    fold_stream_data(&mut state, harness, &data);
     state
+}
+
+fn detect_stream_harness(data: &[u8]) -> Harness {
+    for raw in data.split(|byte| *byte == b'\n') {
+        let raw = trim_ascii(raw);
+        if raw.is_empty() {
+            continue;
+        }
+        let Ok(event) = serde_json::from_slice::<Value>(raw) else {
+            continue;
+        };
+        let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "final" | "text" | "thinking" | "tool_call" | "tool_result" => {
+                return Harness::Dsh;
+            }
+            "status" if event.get("phase").is_some() => return Harness::Dsh,
+            "session" if event.get("sessionId").is_some() => return Harness::Dsh,
+            "session" | "message_update" | "message_end" | "turn_end"
+            | "tool_execution_start" | "tool_execution_end" | "agent_settled" => {
+                return Harness::Pi;
+            }
+            _ => {}
+        }
+    }
+    Harness::Pi
 }
 
 // ---------------------------------------------------------------------------
@@ -902,6 +1117,7 @@ fn safe_punct(character: char) -> bool {
 
 struct StreamReader {
     state: State,
+    harness: Harness,
     status: PathBuf,
     model: String,
     session_mode: String,
@@ -920,10 +1136,12 @@ impl StreamReader {
         session_mode: String,
         started: String,
         start_epoch: f64,
+        harness: Harness,
     ) -> io::Result<Self> {
         let out = OpenOptions::new().create(true).append(true).open(&jsonl)?;
         Ok(Self {
             state: State::new(),
+            harness,
             status,
             model,
             session_mode,
@@ -973,7 +1191,7 @@ impl StreamReader {
             Err(_) => return Ok(false),
         };
         if event.is_object() {
-            Ok(self.state.ingest(&event))
+            Ok(self.state.ingest_for(self.harness, &event))
         } else {
             Ok(false)
         }
@@ -1476,9 +1694,12 @@ fn cmd_parse(path: &str) -> i32 {
         eprintln!("no such event stream: {path}");
         return 2;
     }
-    let state = read_stream(path_buf);
+    let data = fs::read(path_buf).unwrap_or_default();
+    let harness = detect_stream_harness(&data);
+    let mut state = State::new();
+    fold_stream_data(&mut state, harness, &data);
     let text = state.last_text.as_deref().unwrap_or("");
-    let code = verdict(&state);
+    let code = verdict_for(harness, &state);
     let line = summary_line(&state, text.chars().count(), None, None, None, None);
     if write_stdout(&format!("{line}\nwould exit {code}\n")).is_err() {
         return 6;
@@ -1588,6 +1809,7 @@ fn gate_chain(
     verdict_code: i32,
     was_aborted: bool,
     stop_reason: &str,
+    engine_name: &str,
     reader_rc: &str,
     text_chars: usize,
     changed_count: usize,
@@ -1636,7 +1858,20 @@ fn gate_chain(
         );
     }
     if status != 0 {
-        return (6, format!("pi exited {status}; see {}", diag.display()));
+        return (
+            6,
+            format!("{engine_name} exited {status}; see {}", diag.display()),
+        );
+    }
+    if verdict_code == 6 {
+        return (
+            6,
+            format!(
+                "{engine_name} did not finish with a completed final event (reason {stop_reason}); \
+                 see {}",
+                diag.display()
+            ),
+        );
     }
     if !reader_rc.is_empty() && reader_rc != "0" {
         return (
@@ -1652,7 +1887,7 @@ fn gate_chain(
         return (
             7,
             format!(
-                "pi exited 0 with no assistant text; see {}",
+                "{engine_name} exited 0 with no assistant text; see {}",
                 jsonl.display()
             ),
         );
@@ -1688,6 +1923,8 @@ struct RunConfig {
     prog: String,
     pi_bin: PathBuf,
     pi_args: Vec<String>,
+    harness: Harness,
+    task: String,
     model: String,
     session_mode: String,
     requested_session: String,
@@ -1777,6 +2014,7 @@ fn run_locked(cfg: &RunConfig) -> RunResult<i32> {
         cfg.session_mode.clone(),
         started_iso,
         start_epoch,
+        cfg.harness,
     )
     .map_err(|error| {
         diag_error(
@@ -1803,10 +2041,15 @@ fn run_locked(cfg: &RunConfig) -> RunResult<i32> {
             )
         })?;
 
+    let dsh = cfg.harness == Harness::Dsh;
     let mut command = Command::new(&cfg.pi_bin);
     command
         .args(&cfg.pi_args)
-        .stdin(Stdio::null())
+        .stdin(if dsh {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::from(stderr_file))
         .current_dir(&cfg.project);
@@ -1842,6 +2085,16 @@ fn run_locked(cfg: &RunConfig) -> RunResult<i32> {
             127
         }
         Ok(mut spawned) => {
+            if dsh {
+                if let Some(mut stdin) = spawned.stdin.take() {
+                    if let Err(error) = stdin.write_all(cfg.task.as_bytes()) {
+                        diag_note(
+                            &cfg.diag,
+                            &format!("{}: could not write task to stdin: {}\n", cfg.prog, error),
+                        );
+                    }
+                }
+            }
             let pid = spawned.id() as libc::pid_t;
             // pre_exec() ran setsid(), so the child is the leader of its new group.
             // getpgid() here could race the child's setsid(); pid is the group once
@@ -1989,9 +2242,9 @@ fn run_locked(cfg: &RunConfig) -> RunResult<i32> {
 
     let end_epoch = now_epoch();
     let (changed, git_ok) = measure_changes(&cfg.project, &cfg.diag, &cfg.prog);
-    let state = read_stream(&cfg.jsonl);
+    let state = read_stream_for(&cfg.jsonl, cfg.harness);
     let text = state.last_text.clone().unwrap_or_default();
-    let verdict_code = verdict(&state);
+    let verdict_code = verdict_for(cfg.harness, &state);
     let seconds = round_digits(end_epoch - start_epoch, 3);
     let model_name = state.model_name(&cfg.model);
     let evidence = if !changed.is_empty() {
@@ -2080,6 +2333,7 @@ fn run_locked(cfg: &RunConfig) -> RunResult<i32> {
         verdict_code,
         state.aborted,
         state.stop_reason.as_deref().unwrap_or("-"),
+        cfg.harness.name(),
         &reader_rc,
         text_chars,
         changed.len(),
@@ -2121,13 +2375,19 @@ fn cmd_run(project: &str, task_src: &str, dry: bool, prog: &str) -> RunResult<i3
         return Err(Die::new(2, format!("no such project dir: {project}")));
     }
     let project = absolute_path(project);
-    let pi_bin = PathBuf::from(env_default("PI_BIN", DEFAULT_PI_BIN));
-    if !is_executable(&pi_bin) {
-        return Err(Die::new(
-            2,
-            format!("pi not executable at {}", pi_bin.display()),
-        ));
-    }
+    let harness = Harness::from_env();
+    let pi_bin = if harness == Harness::Dsh {
+        PathBuf::from("dsh")
+    } else {
+        let pi_bin = PathBuf::from(env_default("PI_BIN", DEFAULT_PI_BIN));
+        if !is_executable(&pi_bin) {
+            return Err(Die::new(
+                2,
+                format!("pi not executable at {}", pi_bin.display()),
+            ));
+        }
+        pi_bin
+    };
 
     let model = env_default("PI_MODEL", DEFAULT_MODEL);
     let hermes_env = env_default("HERMES_ENV", DEFAULT_HERMES_ENV);
@@ -2190,23 +2450,40 @@ fn cmd_run(project: &str, task_src: &str, dry: bool, prog: &str) -> RunResult<i3
     let diag = logdir.join(format!("pi-{stamp}.diag"));
     let runjson = logdir.join(format!("pi-{stamp}.run.json"));
 
-    let mut pi_args = vec![
-        "-p".to_string(),
-        task.clone(),
-        "--mode".to_string(),
-        "json".to_string(),
-        "--model".to_string(),
-        model.clone(),
-    ];
-    if !tools_env.is_empty() {
-        pi_args.push("--tools".to_string());
-        pi_args.push(tools_env.clone());
-    }
-    if session_mode == "resume" || session_mode == "persist" {
-        pi_args.push("--session-id".to_string());
-        pi_args.push(requested_session.clone());
+    let mut pi_args = if harness == Harness::Dsh {
+        let preset = env_nonempty("DSH_PERMISSION_MODE")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "workspace-write".to_string());
+        vec![
+            "--profile".to_string(),
+            "headless".to_string(),
+            "--json".to_string(),
+            "--permission-mode".to_string(),
+            preset,
+            "-".to_string(),
+        ]
     } else {
-        pi_args.push("--no-session".to_string());
+        vec![
+            "-p".to_string(),
+            task.clone(),
+            "--mode".to_string(),
+            "json".to_string(),
+            "--model".to_string(),
+            model.clone(),
+        ]
+    };
+    if harness == Harness::Pi {
+        if !tools_env.is_empty() {
+            pi_args.push("--tools".to_string());
+            pi_args.push(tools_env.clone());
+        }
+        if session_mode == "resume" || session_mode == "persist" {
+            pi_args.push("--session-id".to_string());
+            pi_args.push(requested_session.clone());
+        } else {
+            pi_args.push("--no-session".to_string());
+        }
     }
 
     if dry {
@@ -2261,9 +2538,17 @@ fn cmd_run(project: &str, task_src: &str, dry: bool, prog: &str) -> RunResult<i3
 
     // Only a DeepSeek-routed model needs the 1Password key. The OpenCode route
     // authenticates through pi's own store, so the default model never touches it.
+    // The dsh engine instead requires its credential directly from the environment.
     let mut deepseek_key = None;
     let mut op_token = None;
-    if model.split('/').next().unwrap_or("") == "deepseek"
+    if harness == Harness::Dsh {
+        if env_nonempty("DEEPSEEK_API_KEY").is_none() {
+            return Err(Die::new(
+                3,
+                "HARNESS=dsh requires DEEPSEEK_API_KEY in the environment".to_string(),
+            ));
+        }
+    } else if model.split('/').next().unwrap_or("") == "deepseek"
         && env_nonempty("DEEPSEEK_API_KEY").is_none()
     {
         let mut token = env_nonempty("OP_SERVICE_ACCOUNT_TOKEN");
@@ -2321,6 +2606,8 @@ fn cmd_run(project: &str, task_src: &str, dry: bool, prog: &str) -> RunResult<i3
         prog: prog.to_string(),
         pi_bin,
         pi_args,
+        harness,
+        task,
         model,
         session_mode,
         requested_session,
@@ -2358,4 +2645,162 @@ fn dispatch_run(argv: &[String], prog: &str) -> RunResult<i32> {
 pub async fn main(argv: &[String]) -> i32 {
     let prog = prog_name();
     finish(dispatch_run(argv, &prog))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn fold(events: &[Value]) -> State {
+        let mut state = State::new();
+        for event in events {
+            state.ingest_for(Harness::Dsh, event);
+        }
+        state
+    }
+
+    #[test]
+    fn dsh_event_fold_accumulates_usage_tools_and_final_text() {
+        let state = fold(&[
+            json!({"type": "session", "sessionId": "sess-dsh", "cwd": "/work/proj"}),
+            json!({"type": "status", "phase": "turn_start", "turn": 1}),
+            json!({"type": "status", "phase": "step_start", "turn": 1, "step": 1}),
+            json!({"type": "thinking", "text": "thinking"}),
+            json!({"type": "text", "text": "working"}),
+            json!({"type": "tool_call", "tool": "bash", "callId": "c1",
+                   "input": {"command": "ls"}}),
+            json!({"type": "tool_result", "tool": "bash", "callId": "c1",
+                   "status": "completed"}),
+            json!({"type": "status", "phase": "step_end", "turn": 1, "step": 1,
+                   "usage": {"inputTokens": 10, "outputTokens": 5,
+                             "cacheReadTokens": 3, "cacheWriteTokens": 2,
+                             "totalTokens": 20}}),
+            json!({"type": "tool_call", "tool": "edit", "callId": "c2",
+                   "input": {"path": "src/a.rs"}}),
+            json!({"type": "tool_result", "tool": "edit", "callId": "c2",
+                   "status": "error"}),
+            json!({"type": "status", "phase": "step_end", "turn": 1, "step": 2,
+                   "usage": {"inputTokens": 4, "outputTokens": 1,
+                             "cacheReadTokens": 6, "cacheWriteTokens": 0,
+                             "totalTokens": 11}}),
+            json!({"type": "status", "phase": "turn_end", "turn": 1,
+                   "reason": {"kind": "completed"}}),
+            json!({"type": "final", "sessionId": "sess-dsh",
+                   "reason": {"kind": "completed"}, "text": "done"}),
+        ]);
+
+        assert_eq!(state.session_id, "sess-dsh");
+        assert_eq!(state.turns, 1);
+        assert_eq!(
+            state.tools.0,
+            vec![("bash".to_string(), 1u64), ("edit".to_string(), 1u64)]
+        );
+        assert_eq!(state.edited, vec!["src/a.rs".to_string()]);
+        assert_eq!(state.last_tool.as_deref(), Some("edit"));
+        assert_eq!(state.last_tool_ok, Some(false));
+        assert_eq!(state.usage.input.as_i64(), Some(14));
+        assert_eq!(state.usage.output.as_i64(), Some(6));
+        assert_eq!(state.usage.cacheRead.as_i64(), Some(9));
+        assert_eq!(state.usage.cacheWrite.as_i64(), Some(2));
+        assert_eq!(state.usage.totalTokens.as_i64(), Some(31));
+        assert_eq!(state.usage.reasoning.as_i64(), Some(0));
+        assert_eq!(state.last_text.as_deref(), Some("done"));
+        assert_eq!(state.stop_reason.as_deref(), Some("completed"));
+        assert!(state.final_seen);
+        assert_eq!(state.final_kind.as_deref(), Some("completed"));
+        assert!(!state.aborted);
+        assert_eq!(verdict_for(Harness::Dsh, &state), 0);
+    }
+
+    #[test]
+    fn dsh_final_text_replaces_streamed_text_even_when_empty() {
+        let state = fold(&[
+            json!({"type": "text", "text": "partial"}),
+            json!({"type": "final", "sessionId": "s", "reason": {"kind": "completed"},
+                   "text": ""}),
+        ]);
+        assert_eq!(state.last_text.as_deref(), Some(""));
+        assert_eq!(state.stream_text, "");
+        assert_eq!(dsh_verdict(&state), 0);
+        let (code, _) = gate_chain(
+            0,
+            dsh_verdict(&state),
+            state.aborted,
+            state.stop_reason.as_deref().unwrap_or("-"),
+            "dsh",
+            "",
+            0,
+            0,
+            false,
+            true,
+            "0",
+            Path::new("."),
+            Path::new("out"),
+            Path::new("jsonl"),
+            Path::new("diag"),
+        );
+        assert_eq!(code, 7);
+    }
+
+    #[test]
+    fn dsh_verdict_requires_a_completed_final_event() {
+        let missing = fold(&[
+            json!({"type": "session", "sessionId": "s"}),
+            json!({"type": "status", "phase": "turn_end", "turn": 1,
+                   "reason": {"kind": "completed"}}),
+        ]);
+        assert_eq!(dsh_verdict(&missing), 6);
+
+        let null_reason = fold(&[json!({
+            "type": "final", "sessionId": "s", "reason": null, "text": "answer"
+        })]);
+        assert_eq!(dsh_verdict(&null_reason), 6);
+
+        let error = fold(&[json!({
+            "type": "final", "sessionId": "s",
+            "reason": {"kind": "error"}, "text": "answer"
+        })]);
+        assert_eq!(dsh_verdict(&error), 6);
+        assert_eq!(error.stop_reason.as_deref(), Some("error"));
+    }
+
+    #[test]
+    fn dsh_aborted_final_is_verdict_nine() {
+        let state = fold(&[
+            json!({"type": "session", "sessionId": "s"}),
+            json!({"type": "final", "sessionId": "s",
+                   "reason": {"kind": "aborted"}, "text": "partial"}),
+        ]);
+        assert!(state.aborted);
+        assert_eq!(state.stop_reason.as_deref(), Some("aborted"));
+        assert_eq!(dsh_verdict(&state), 9);
+        let (code, _) = gate_chain(
+            1,
+            dsh_verdict(&state),
+            state.aborted,
+            state.stop_reason.as_deref().unwrap_or("-"),
+            "dsh",
+            "",
+            7,
+            0,
+            false,
+            true,
+            "0",
+            Path::new("."),
+            Path::new("out"),
+            Path::new("jsonl"),
+            Path::new("diag"),
+        );
+        assert_eq!(code, 9);
+    }
+
+    #[test]
+    fn pi_verdict_is_unchanged() {
+        let state = State::new();
+        assert_eq!(verdict_for(Harness::Pi, &state), 0);
+        let mut aborted = State::new();
+        aborted.aborted = true;
+        assert_eq!(verdict_for(Harness::Pi, &aborted), 9);
+    }
 }

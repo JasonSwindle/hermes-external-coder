@@ -136,6 +136,12 @@ pub struct Config {
     pub pi_run: String,
     pub pi_bin: String,
     pub pi_model: String,
+    /// Engine selector: `dsh` runs DeepSeek Harness, anything else keeps pi.
+    pub harness: String,
+    /// Permission preset passed to `dsh --permission-mode`.
+    pub dsh_permission_mode: String,
+    /// DeepSeek Harness credential, forwarded to the run subcommand.
+    pub deepseek_api_key: String,
     pub env_extra: BTreeMap<String, String>,
     pub sweep: bool,
 
@@ -337,6 +343,14 @@ impl Config {
             pi_run,
             pi_bin: env("PI_BIN").unwrap_or_default(),
             pi_model: env("PI_MODEL").unwrap_or_default(),
+            harness: env("HARNESS")
+                .map(|value| value.trim().to_ascii_lowercase())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "pi".to_string()),
+            dsh_permission_mode: env("DSH_PERMISSION_MODE")
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| "workspace-write".to_string()),
+            deepseek_api_key: env("DEEPSEEK_API_KEY").unwrap_or_default(),
             env_extra: BTreeMap::new(),
             sweep: env_flag(&env, "SWEEP", true),
             job_topic: topics.job_topic,
@@ -374,6 +388,9 @@ impl Config {
             pi_run: "/bin/false".to_string(),
             pi_bin: String::new(),
             pi_model: String::new(),
+            harness: "pi".to_string(),
+            dsh_permission_mode: "workspace-write".to_string(),
+            deepseek_api_key: String::new(),
             env_extra: BTreeMap::new(),
             sweep: true,
             job_topic: topics.job_topic,

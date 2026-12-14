@@ -99,6 +99,15 @@ pub fn spawn(job: &Job, cfg: &Config, task_file: &Path) -> Result<Spawned, Spawn
     if !cfg.pi_model.is_empty() {
         command.env("PI_MODEL", cfg.pi_model.as_str());
     }
+    if cfg.harness == "dsh" {
+        command.env("HARNESS", cfg.harness.as_str());
+        if !cfg.dsh_permission_mode.is_empty() {
+            command.env("DSH_PERMISSION_MODE", cfg.dsh_permission_mode.as_str());
+        }
+        if !cfg.deepseek_api_key.is_empty() {
+            command.env("DEEPSEEK_API_KEY", cfg.deepseek_api_key.as_str());
+        }
+    }
 
     match stderr_log(job, cfg) {
         Some(file) => {

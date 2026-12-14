@@ -82,6 +82,8 @@ fn command() -> Command {
         "HERMES_ENV",
         "DEEPSEEK_API_KEY",
         "OP_SERVICE_ACCOUNT_TOKEN",
+        "HARNESS",
+        "DSH_PERMISSION_MODE",
     ] {
         command.env_remove(name);
     }
