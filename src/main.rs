@@ -3,6 +3,7 @@
 
 use pi_mqtt_bridge::bridge_run;
 use pi_mqtt_bridge::caller;
+use pi_mqtt_bridge::harness;
 use pi_mqtt_bridge::run;
 
 const DISPATCH_USAGE: &str = "usage: external-coder {bridge,req,run,status,parse} [args...]";
@@ -53,6 +54,7 @@ async fn dispatch(argv: &[String]) -> i32 {
         }
         "status" => run::status_main(&argv[2..]),
         "parse" => run::parse_main(&argv[2..]),
+        "harness" => harness::main(&argv[2..]),
         _ => {
             eprintln!("{}", DISPATCH_USAGE);
             2

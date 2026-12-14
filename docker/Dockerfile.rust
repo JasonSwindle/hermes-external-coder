@@ -101,8 +101,12 @@ RUN set -eux; \
 # ---------------------------------------------------------------------------
 FROM debian:bookworm-slim AS scaffold
 
+COPY docker/harnesses/ /rootfs/etc/external-coder/harnesses/
+
 RUN set -eux; \
     mkdir -p /rootfs/home/pi/.pi/agent /rootfs/tmp /rootfs/etc; \
+    chmod -R 0555 /rootfs/etc/external-coder/harnesses; \
+    chown -R 0:0 /rootfs/etc/external-coder/harnesses; \
     chmod 0755 /rootfs/home/pi; \
     chown -R 1000:1000 /rootfs/home/pi; \
     chmod 1777 /rootfs/tmp; \

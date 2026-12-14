@@ -86,11 +86,13 @@ COPY --from=build /out/bin/ /opt/external-coder/bin/
 COPY docker/dsh-entrypoint.sh /usr/local/bin/dsh-entrypoint.sh
 COPY docker/dsh-web.patch.yml /opt/external-coder/share/dsh-web.patch.yml
 COPY docker/dsh-profile-seed.patch.yml /opt/external-coder/share/dsh-profile-seed.patch.yml
+COPY docker/harnesses/ /etc/external-coder/harnesses/
 
 RUN set -eux; \
     chmod 0755 /usr/local/bin/dsh-entrypoint.sh; \
     chmod 0644 /opt/external-coder/share/dsh-web.patch.yml /opt/external-coder/share/dsh-profile-seed.patch.yml; \
-    chown -R 0:0 /opt/external-coder /usr/local/bin/dsh-entrypoint.sh; \
+    chmod -R 0555 /etc/external-coder/harnesses; \
+    chown -R 0:0 /opt/external-coder /usr/local/bin/dsh-entrypoint.sh /etc/external-coder; \
     test "$(dsh --version)" = "0.3.0-rc.2"
 
 # node-addon-native-custom-loader copies the native binding into os.tmpdir()

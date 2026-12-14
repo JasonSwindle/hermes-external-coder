@@ -1,0 +1,7 @@
+schema = 1
+name = "dsh"
+command = "dsh"
+argv = ["--profile", "headless", "--json", "--permission-mode", "{perms}", "-"]
+stdin = "task"
+stream = "dsh-ndjson"
+capabilities = { tools = "refuses-requested", sandbox = "mounts", cost = "usd", session_resume = true }

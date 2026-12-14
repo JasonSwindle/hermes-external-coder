@@ -84,9 +84,14 @@ fn command() -> Command {
         "OP_SERVICE_ACCOUNT_TOKEN",
         "HARNESS",
         "DSH_PERMISSION_MODE",
+        "HARNESS_DIR",
     ] {
         command.env_remove(name);
     }
+    command.env(
+        "HARNESS_DIR",
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/harnesses"),
+    );
     command
 }
 
@@ -1257,4 +1262,250 @@ fn dsh_exit_code_mapping_covers_nonzero_and_final_reasons() {
     let record = read_json(&one_log(&project, ".run.json"));
     assert_eq!(record["exit"], 124);
     assert_no_lock(&project);
+}
+
+#[test]
+fn stub_raw_fixture_runs_through_the_driver() {
+    let root = TempRoot::new("stub-raw");
+    let project = root.project("project");
+    let task = root.write("task.md", "raw task\n");
+    let bin = root.path().join("bin");
+    fs::create_dir_all(&bin).expect("create bin dir");
+    let stub = bin.join("stub");
+    fs::write(&stub, "#!/bin/sh\nprintf 'stub raw output\\n'\n").expect("write stub");
+    let mut permissions = fs::metadata(&stub).expect("stat stub").permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&stub, permissions).expect("chmod stub");
+
+    let mut cmd = command();
+    cmd.arg("run")
+        .arg(&project)
+        .arg(&task)
+        .env("HARNESS", "stub")
+        .env("PI_SESSION_MODE", "ephemeral")
+        .env("PI_TIMEOUT", "0");
+    let current = std::env::var("PATH").unwrap_or_default();
+    cmd.env("PATH", format!("{}:{current}", bin.display()));
+    let output = run(cmd);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        fs::read_to_string(one_log(&project, ".out")).unwrap(),
+        "stub raw output\n"
+    );
+    let record = read_json(&one_log(&project, ".run.json"));
+    assert_eq!(record["exit"], 0);
+    assert_eq!(record["verdict"], 0);
+    assert_no_lock(&project);
+}
+
+#[test]
+fn placeholder_is_a_whole_argv_element() {
+    let root = TempRoot::new("placeholder-argv");
+    let project = root.project("project");
+    let task = root.write("task.md", "two words\n");
+    let argv_log = root.path().join("argv");
+    let bin = root.path().join("bin");
+    fs::create_dir_all(&bin).expect("create bin dir");
+    let stub = bin.join("ph-stub");
+    fs::write(
+        &stub,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >\"{}\"\nprintf 'ok\\n'\n",
+            argv_log.display()
+        ),
+    )
+    .expect("write ph-stub");
+    let mut permissions = fs::metadata(&stub).expect("stat ph-stub").permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&stub, permissions).expect("chmod ph-stub");
+    root.write(
+        "harnesses/ph.toml",
+        concat!(
+            "schema = 1\n",
+            "name = \"ph\"\n",
+            "command = \"ph-stub\"\n",
+            "argv = [\"--model\", \"{model}\", \"--project\", \"{project}\", ",
+            "\"--perms\", \"{perms}\", \"--task\", \"{task}\"]\n",
+            "stdin = \"none\"\n",
+            "stream = \"raw\"\n",
+            "capabilities = {}\n"
+        ),
+    );
+
+    let mut cmd = command();
+    cmd.arg("run")
+        .arg(&project)
+        .arg(&task)
+        .env("HARNESS", "ph")
+        .env("HARNESS_DIR", root.path().join("harnesses"))
+        .env("PI_MODEL", "test/model")
+        .env("DSH_PERMISSION_MODE", "danger-full-access")
+        .env("PI_SESSION_MODE", "ephemeral")
+        .env("PI_TIMEOUT", "0");
+    let current = std::env::var("PATH").unwrap_or_default();
+    cmd.env("PATH", format!("{}:{current}", bin.display()));
+    let output = run(cmd);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+
+    let argv: Vec<String> = fs::read_to_string(&argv_log)
+        .expect("argv log")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        argv,
+        vec![
+            "--model".to_string(),
+            "test/model".to_string(),
+            "--project".to_string(),
+            project.display().to_string(),
+            "--perms".to_string(),
+            "danger-full-access".to_string(),
+            "--task".to_string(),
+            "two words".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn unknown_schema_major_is_refused() {
+    let root = TempRoot::new("schema-major");
+    let harnesses = root.path().join("harnesses");
+    root.write(
+        "harnesses/bad.toml",
+        concat!(
+            "schema = 2\n",
+            "name = \"bad\"\n",
+            "command = \"x\"\n",
+            "argv = []\n",
+            "stdin = \"none\"\n",
+            "stream = \"raw\"\n",
+            "capabilities = {}\n"
+        ),
+    );
+    let mut cmd = command();
+    cmd.arg("harness")
+        .arg("list")
+        .env("HARNESS_DIR", &harnesses);
+    let output = run(cmd);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let errors = stderr(&output);
+    assert!(errors.contains("schema"), "{errors}");
+    assert!(errors.contains('2'), "{errors}");
+    assert!(errors.contains("supported"), "{errors}");
+    assert!(errors.contains('1'), "{errors}");
+    assert!(errors.contains("bad"), "{errors}");
+}
+
+#[test]
+fn duplicate_name_is_refused() {
+    let root = TempRoot::new("duplicate");
+    let harnesses = root.path().join("harnesses");
+    let manifest = concat!(
+        "schema = 1\n",
+        "name = \"dup\"\n",
+        "command = \"x\"\n",
+        "argv = []\n",
+        "stdin = \"none\"\n",
+        "stream = \"raw\"\n",
+        "capabilities = {}\n"
+    );
+    root.write("harnesses/dup.toml", manifest);
+    root.write("harnesses/dup2.toml", manifest);
+    let mut cmd = command();
+    cmd.arg("harness")
+        .arg("list")
+        .env("HARNESS_DIR", &harnesses);
+    let output = run(cmd);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let errors = stderr(&output);
+    assert!(errors.contains("duplicate"), "{errors}");
+    assert!(errors.contains("dup"), "{errors}");
+}
+
+#[test]
+fn unknown_stream_names_the_supported_list() {
+    let root = TempRoot::new("unknown-stream");
+    let harnesses = root.path().join("harnesses");
+    root.write(
+        "harnesses/streamless.toml",
+        concat!(
+            "schema = 1\n",
+            "name = \"streamless\"\n",
+            "command = \"x\"\n",
+            "argv = []\n",
+            "stdin = \"none\"\n",
+            "stream = \"bogus\"\n",
+            "capabilities = {}\n"
+        ),
+    );
+    let mut cmd = command();
+    cmd.arg("harness")
+        .arg("list")
+        .env("HARNESS_DIR", &harnesses);
+    let output = run(cmd);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let errors = stderr(&output);
+    assert!(errors.contains("bogus"), "{errors}");
+    assert!(errors.contains("pi-jsonl"), "{errors}");
+    assert!(errors.contains("dsh-ndjson"), "{errors}");
+    assert!(errors.contains("raw"), "{errors}");
+}
+
+#[test]
+fn missing_module_exits_three_and_lists_discovered() {
+    let root = TempRoot::new("unknown-module");
+    let project = root.project("project");
+    let task = root.write("task.md", "ghost task\n");
+    let mut cmd = command();
+    cmd.arg("run")
+        .arg(&project)
+        .arg(&task)
+        .env("HARNESS", "ghost")
+        .env(
+            "HARNESS_DIR",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/harnesses"),
+        )
+        .env("PI_TIMEOUT", "0");
+    let output = run(cmd);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    let errors = stderr(&output);
+    assert!(errors.contains("ghost"), "{errors}");
+    assert!(errors.contains("dsh"), "{errors}");
+    assert!(errors.contains("stub"), "{errors}");
+    assert!(!project.join(".pi-run.lock").exists());
+}
+
+#[test]
+fn harness_list_json_supports_validation_and_reports_capabilities() {
+    let root = TempRoot::new("harness-json");
+    let bin = root.path().join("bin");
+    fs::create_dir_all(&bin).expect("create bin dir");
+    let stub = bin.join("stub");
+    fs::write(&stub, "#!/bin/sh\nprintf 'stub\\n'\n").expect("write stub");
+    let mut permissions = fs::metadata(&stub).expect("stat stub").permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&stub, permissions).expect("chmod stub");
+
+    let mut cmd = command();
+    cmd.arg("harness").arg("list").arg("--json");
+    let current = std::env::var("PATH").unwrap_or_default();
+    cmd.env("PATH", format!("{}:{current}", bin.display()));
+    let output = run(cmd);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let document: Value =
+        serde_json::from_str(&stdout(&output)).expect("harness list JSON must parse");
+    let entries = document.as_array().expect("JSON array");
+    let dsh = entries
+        .iter()
+        .find(|entry| entry["name"] == "dsh")
+        .expect("dsh entry");
+    assert_eq!(dsh["stream"], "dsh-ndjson");
+    assert_eq!(dsh["capabilities"]["tools"], "refuses-requested");
+    let stub = entries
+        .iter()
+        .find(|entry| entry["name"] == "stub")
+        .expect("stub entry");
+    assert_eq!(stub["stream"], "raw");
+    assert_eq!(stub["capabilities"]["fixture"], "third");
 }

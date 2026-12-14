@@ -119,8 +119,10 @@ pub fn child_env(
     if !cfg.pi_model.is_empty() {
         env.insert("PI_MODEL".to_string(), cfg.pi_model.clone());
     }
-    if cfg.harness == "dsh" {
+    if cfg.harness != "pi" {
         env.insert("HARNESS".to_string(), cfg.harness.clone());
+    }
+    if cfg.harness == "dsh" {
         if !cfg.dsh_permission_mode.is_empty() {
             env.insert(
                 "DSH_PERMISSION_MODE".to_string(),
@@ -153,7 +155,10 @@ pub fn child_env(
 }
 
 fn forbidden_child_env(name: &str) -> bool {
-    name == "OP_SERVICE_ACCOUNT_TOKEN" || name == "TOKEN" || name.starts_with("MQTT_")
+    name == "OP_SERVICE_ACCOUNT_TOKEN"
+        || name == "TOKEN"
+        || name == "BRIDGE_TOKEN"
+        || name.starts_with("MQTT_")
 }
 
 fn parent_env_snapshot() -> BTreeMap<String, String> {
@@ -295,6 +300,7 @@ mod tests {
         parent.insert("MQTT_USERNAME".to_string(), "broker-user".to_string());
         parent.insert("MQTT_HOST".to_string(), "broker.local".to_string());
         parent.insert("NARB_DISABLE_NATIVE_CACHE".to_string(), "1".to_string());
+        parent.insert("BRIDGE_TOKEN".to_string(), "bridge-secret".to_string());
         parent
     }
 
@@ -340,6 +346,10 @@ mod tests {
             "an MQTT_* variable reached the dsh child: {:?}",
             env.keys().collect::<Vec<_>>()
         );
+        assert!(
+            !env.contains_key("BRIDGE_TOKEN"),
+            "BRIDGE_TOKEN must not reach the dsh child"
+        );
 
         // Without a resolved cfg key, the parent's non-empty value is the fallback.
         cfg.deepseek_api_key.clear();
@@ -356,6 +366,18 @@ mod tests {
         assert!(!env.contains_key("OP_SERVICE_ACCOUNT_TOKEN"));
         assert!(!env.contains_key("MQTT_PASSWORD"));
         assert!(!env.contains_key("MQTT_USERNAME"));
+        assert!(!env.contains_key("BRIDGE_TOKEN"));
+        assert!(env.keys().all(|name| !name.starts_with("MQTT_")));
+
+        // A selected non-pi/non-dsh module still receives its HARNESS name, but
+        // none of the dsh-specific credential or permission variables.
+        cfg.harness = "stub".to_string();
+        let env = child_env(&job, &cfg, &parent_env());
+        assert_eq!(env.get("HARNESS").map(String::as_str), Some("stub"));
+        assert!(!env.contains_key("DEEPSEEK_API_KEY"));
+        assert!(!env.contains_key("DSH_PERMISSION_MODE"));
+        assert!(!env.contains_key("NARB_DISABLE_NATIVE_CACHE"));
+        assert!(!env.contains_key("BRIDGE_TOKEN"));
         assert!(env.keys().all(|name| !name.starts_with("MQTT_")));
     }
 }

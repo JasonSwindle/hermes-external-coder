@@ -11,6 +11,7 @@ pub mod caller;
 pub mod client;
 pub mod config;
 pub mod engine;
+pub mod harness;
 pub mod intake;
 pub mod ledger;
 pub mod logging;
