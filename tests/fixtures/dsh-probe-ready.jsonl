@@ -1,0 +1,8 @@
+{"type":"session","sessionId":"session-a594b96f-abc6-41c2-aae4-f636c2f93a2d","cwd":"/opt/data/cache/scratch/dsh-probe"}
+{"type":"status","phase":"turn_start","turn":1}
+{"type":"status","phase":"step_start","turn":1,"step":1}
+{"type":"thinking","text":"The user wants me to reply with exactly the word READY and call no tools. Simple."}
+{"type":"text","text":"READY"}
+{"type":"status","phase":"step_end","turn":1,"step":1,"usage":{"inputTokens":6130,"outputTokens":22,"cacheReadTokens":0,"cacheWriteTokens":0,"totalTokens":6152}}
+{"type":"status","phase":"turn_end","turn":1,"reason":{"kind":"completed"}}
+{"type":"final","sessionId":"session-a594b96f-abc6-41c2-aae4-f636c2f93a2d","reason":{"kind":"completed"},"text":"READY"}

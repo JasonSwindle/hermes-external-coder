@@ -37,6 +37,7 @@ use serde_json::{Number, Value};
 
 const DEFAULT_PI_BIN: &str = "/opt/data/.tools/pi/node_modules/.bin/pi";
 const DEFAULT_MODEL: &str = "opencode-go/deepseek-v4.1-flash";
+const DEFAULT_DSH_MODEL: &str = "deepseek-flash";
 const DEFAULT_HERMES_ENV: &str = "/opt/data/.env";
 const DEFAULT_KEY_REF: &str = "op://Agents - Juno/v2z3yo2otvbl5czlipubxplsqm/credential";
 const DEFAULT_TIMEOUT: &str = "3600";
@@ -409,6 +410,48 @@ impl Usage {
             *slot = merged;
         }
     }
+}
+
+/// One-row list-price table for the model dsh runs by default.
+///
+/// Source: https://api-docs.deepseek.com/quick_start/pricing, read 2026-12-14.
+/// USD per 1M tokens at the published peak rates for `deepseek-flash`:
+/// cache-hit input $0.006, cache-miss input $0.30, output $1.20. Off-peak is
+/// half those rates; pricing at peak keeps `MAX_JOB_COST_USD` and
+/// `DAILY_BUDGET_USD` conservative. DeepSeek publishes no separate cache-write
+/// rate, so `cacheWrite` tokens are billed at the cache-miss input rate.
+struct ModelRate {
+    model: &'static str,
+    cache_hit_usd_per_mtok: f64,
+    cache_miss_usd_per_mtok: f64,
+    output_usd_per_mtok: f64,
+}
+
+const DSH_RATES: [ModelRate; 1] = [ModelRate {
+    model: "deepseek-flash",
+    cache_hit_usd_per_mtok: 0.006,
+    cache_miss_usd_per_mtok: 0.30,
+    output_usd_per_mtok: 1.20,
+}];
+
+fn rate_for_model(model: &str) -> Option<&'static ModelRate> {
+    let base = model.rsplit('/').next().unwrap_or(model);
+    DSH_RATES.iter().find(|rate| rate.model == base)
+}
+
+/// USD cost of one dsh run from the accumulated `step_end` usage.
+fn dsh_cost_usd(model: &str, usage: &Usage) -> f64 {
+    let Some(rate) = rate_for_model(model) else {
+        return 0.0;
+    };
+    let tokens = |value: &Number| value.as_f64().unwrap_or(0.0).max(0.0);
+    let hit = tokens(&usage.cacheRead);
+    let miss = tokens(&usage.input) + tokens(&usage.cacheWrite);
+    let output = tokens(&usage.output);
+    (hit * rate.cache_hit_usd_per_mtok
+        + miss * rate.cache_miss_usd_per_mtok
+        + output * rate.output_usd_per_mtok)
+        / 1_000_000.0
 }
 
 fn number_for_sum(value: &Value) -> Option<Number> {
@@ -2247,6 +2290,10 @@ fn run_locked(cfg: &RunConfig) -> RunResult<i32> {
     let verdict_code = verdict_for(cfg.harness, &state);
     let seconds = round_digits(end_epoch - start_epoch, 3);
     let model_name = state.model_name(&cfg.model);
+    let cost = match cfg.harness {
+        Harness::Pi => state.cost,
+        Harness::Dsh => dsh_cost_usd(&model_name, &state.usage),
+    };
     let evidence = if !changed.is_empty() {
         "git"
     } else if !state.edited.is_empty() {
@@ -2271,7 +2318,7 @@ fn run_locked(cfg: &RunConfig) -> RunResult<i32> {
         tools: state.tools.clone(),
         edited_paths: state.edited.clone(),
         usage: state.usage.clone(),
-        cost: round_digits(state.cost, 8),
+        cost: round_digits(cost, 8),
         changed_paths: changed.clone(),
         change_evidence: evidence.to_string(),
     };
@@ -2389,7 +2436,11 @@ fn cmd_run(project: &str, task_src: &str, dry: bool, prog: &str) -> RunResult<i3
         pi_bin
     };
 
-    let model = env_default("PI_MODEL", DEFAULT_MODEL);
+    let model = if harness == Harness::Dsh {
+        DEFAULT_DSH_MODEL.to_string()
+    } else {
+        env_default("PI_MODEL", DEFAULT_MODEL)
+    };
     let hermes_env = env_default("HERMES_ENV", DEFAULT_HERMES_ENV);
     let key_ref = env_default("PI_KEY_OP_REF", DEFAULT_KEY_REF);
     let timeout_text = env_default("PI_TIMEOUT", DEFAULT_TIMEOUT);
@@ -2802,5 +2853,65 @@ mod tests {
         let mut aborted = State::new();
         aborted.aborted = true;
         assert_eq!(verdict_for(Harness::Pi, &aborted), 9);
+    }
+
+    #[test]
+    fn dsh_cost_matches_the_deepseek_flash_rate_table() {
+        let mut usage = Usage::zero();
+        usage.input = Number::from(1_000_000_i64);
+        usage.cacheRead = Number::from(1_000_000_i64);
+        usage.output = Number::from(1_000_000_i64);
+        let cost = dsh_cost_usd("deepseek-flash", &usage);
+        assert!((cost - 1.506).abs() < 1e-12, "cost {cost}");
+
+        let mut probe = Usage::zero();
+        probe.input = Number::from(6130_i64);
+        probe.output = Number::from(22_i64);
+        probe.totalTokens = Number::from(6152_i64);
+        let probe_cost = round_digits(dsh_cost_usd("deepseek-flash", &probe), 8);
+        assert!((probe_cost - 0.0018654).abs() < 1e-12, "cost {probe_cost}");
+
+        // Provider-qualified labels still resolve to the one row.
+        assert!((dsh_cost_usd("deepseek-direct/deepseek-flash", &probe) - probe_cost).abs() < 1e-12);
+        assert_eq!(dsh_cost_usd("unknown-model", &usage), 0.0);
+    }
+
+    #[test]
+    fn fold_recorded_ready_probe_stream_reads_ready_and_usage() {
+        // /opt/data/cache/scratch/dsh-probe/out.jsonl, copied into tests/fixtures.
+        let data = include_bytes!("../tests/fixtures/dsh-probe-ready.jsonl");
+        let harness = detect_stream_harness(data);
+        assert!(harness == Harness::Dsh);
+        let mut state = State::new();
+        fold_stream_data(&mut state, harness, data);
+        assert_eq!(state.last_text.as_deref(), Some("READY"));
+        assert_eq!(state.final_kind.as_deref(), Some("completed"));
+        assert_eq!(verdict_for(harness, &state), 0);
+        assert_eq!(state.usage.input.as_i64(), Some(6130));
+        assert_eq!(state.usage.output.as_i64(), Some(22));
+        assert_eq!(state.usage.totalTokens.as_i64(), Some(6152));
+    }
+
+    #[test]
+    fn fold_recorded_card1_run_stream_reports_final_text_and_usage() {
+        // /opt/data/cache/scratch/dsh-card1-out.jsonl is the card-1 authoring run.
+        let data = include_bytes!("../tests/fixtures/dsh-card1-out.jsonl");
+        let harness = detect_stream_harness(data);
+        assert!(harness == Harness::Dsh);
+        let mut state = State::new();
+        fold_stream_data(&mut state, harness, data);
+        let text = state.last_text.as_deref().unwrap_or("");
+        assert!(
+            text.starts_with("Implemented the `HARNESS=dsh`"),
+            "unexpected final text: {}",
+            last_chars(text, 80)
+        );
+        assert_eq!(state.final_kind.as_deref(), Some("completed"));
+        assert_eq!(verdict_for(harness, &state), 0);
+        assert_eq!(state.turns, 1);
+        assert!(state.usage.input.as_i64().unwrap_or(0) > 0);
+        assert!(state.usage.output.as_i64().unwrap_or(0) > 0);
+        assert!(state.usage.cacheRead.as_i64().unwrap_or(0) > 0);
+        assert!(state.usage.totalTokens.as_i64().unwrap_or(0) > 0);
     }
 }

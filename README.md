@@ -162,10 +162,9 @@ for it to go stale before taking over, and with `--force` it starts immediately.
 `TOPIC_NS` names the wire namespace and defaults to `coder`; it derives the job
 topic, result prefix, invalid-result topic and heartbeat topic. The four
 per-topic variables `JOB_TOPIC`, `RESULT_PREFIX`, `INVALID_RESULT_TOPIC` and
-`HEARTBEAT_TOPIC` override those derived values individually. That lets a second
-bridge run beside the deployed one without stealing its jobs or fighting over
-its retained status. With the default namespace the names are `coder/jobs`,
-`coder/results/`, `coder/results/invalid` and `coder/worker/status`.
+`HEARTBEAT_TOPIC` override those derived values individually. That lets a second bridge run beside the deployed one without stealing its jobs or fighting over its retained status. With the default namespace the names are `coder/jobs`, `coder/results/`, `coder/results/invalid` and `coder/worker/status`.
+
+Each bridge identifies itself to the broker as `ec-bridge-<namespace>-<pid>-<8-hex random>` (the namespace is sanitized to `[A-Za-z0-9_-]` and capped at 24 characters). That replaces the old `pi-bridge-<pid>` format, which collided because both lane containers run as PID 1.
 
 Exit codes: `0` clean shutdown, `1` configuration or connect/subscribe error,
 `2` usage error, `3` refused because a fresh heartbeat still holds the topic.

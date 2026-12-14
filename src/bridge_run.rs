@@ -6,8 +6,9 @@
 //! serve. The real client pumps its event loop in its own task, so this module
 //! only has to build the options, subscribe, and hand the client to [`Bridge`].
 
+use std::io::Read;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rumqttc::v5::MqttOptions;
 use serde_json::json;
@@ -101,11 +102,12 @@ pub async fn run(argv: &[String]) -> i32 {
         return run_stub(cfg, ledger, logger, stub).await;
     }
 
-    let mut options = MqttOptions::new(
-        format!("pi-bridge-{}", std::process::id()),
-        cfg.mqtt_host.clone(),
-        cfg.mqtt_port,
+    let client_id = bridge_client_id(
+        cfg.job_topic.split('/').next().unwrap_or("bridge"),
+        std::process::id(),
+        random_nonce(),
     );
+    let mut options = MqttOptions::new(client_id, cfg.mqtt_host.clone(), cfg.mqtt_port);
     options.set_keep_alive(Duration::from_secs(30));
     options.set_clean_start(true);
     options.set_manual_acks(true);
@@ -198,6 +200,45 @@ pub async fn run(argv: &[String]) -> i32 {
     0
 }
 
+/// The bridge's MQTT client id.
+///
+/// Format history:
+/// - old: `pi-bridge-{pid}`. Both lane containers run as PID 1 on the same
+///   broker, so adding a second bridge evicted the first (and back again).
+/// - new: `ec-bridge-{namespace}-{pid}-{8-hex random}`, with the namespace
+///   sanitized to `[A-Za-z0-9_-]` and capped at 24 characters.
+pub fn bridge_client_id(namespace: &str, pid: u32, nonce: u32) -> String {
+    let mut sanitized: String = namespace
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
+                character
+            } else {
+                '-'
+            }
+        })
+        .take(24)
+        .collect();
+    if sanitized.is_empty() {
+        sanitized.push_str("ns");
+    }
+    format!("ec-bridge-{sanitized}-{pid}-{nonce:08x}")
+}
+
+fn random_nonce() -> u32 {
+    let mut bytes = [0_u8; 4];
+    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+        if file.read_exact(&mut bytes).is_ok() {
+            return u32::from_le_bytes(bytes);
+        }
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    (nanos as u32) ^ ((nanos >> 32) as u32) ^ std::process::id()
+}
+
 /// The deterministic in-process path used by tests and the smoke run.
 async fn run_stub(
     cfg: Config,
@@ -259,4 +300,39 @@ fn log_start(bridge: &Bridge) {
             ),
         ],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_id_is_namespace_scoped_and_sanitized() {
+        let coder = bridge_client_id("coder", 1, 0xdead_beef);
+        let dsh = bridge_client_id("dsh", 1, 0xdead_beef);
+        assert_eq!(coder, "ec-bridge-coder-1-deadbeef");
+        assert_eq!(dsh, "ec-bridge-dsh-1-deadbeef");
+        assert_ne!(coder, dsh);
+        assert_ne!(
+            bridge_client_id("dsh", 1, 1),
+            bridge_client_id("dsh", 2, 1)
+        );
+        assert_ne!(
+            bridge_client_id("dsh", 1, 1),
+            bridge_client_id("dsh", 1, 2)
+        );
+
+        let long = "a".repeat(90);
+        for namespace in ["dsh strange/#+ns", "", "/leading", long.as_str()] {
+            let id = bridge_client_id(namespace, 42, 3);
+            assert!(
+                id.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+                "invalid character in {id}"
+            );
+            assert!(id.len() <= 64, "client id too long: {id}");
+            assert!(id.starts_with("ec-bridge-"), "{id}");
+        }
+        assert_eq!(bridge_client_id("", 1, 0), "ec-bridge-ns-1-00000000");
+    }
 }

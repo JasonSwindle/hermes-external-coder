@@ -1043,3 +1043,218 @@ fn logs_creation_failure_is_exit_six_before_the_lock() {
     );
     assert!(!project.join(".pi-run.lock").exists());
 }
+
+const DSH_READY_STREAM: &str = include_str!("fixtures/dsh-probe-ready.jsonl");
+
+fn run_dsh_stub(root: &TempRoot, tag: &str, body: &str, timeout: &str) -> (Output, PathBuf) {
+    let project = root.project(tag);
+    let task = root.write(&format!("{tag}.md"), "dsh task\n");
+    let bin = root.path().join(format!("{tag}-bin"));
+    fs::create_dir_all(&bin).expect("create dsh bin dir");
+    let stub = bin.join("dsh");
+    fs::write(&stub, format!("#!/bin/sh\n{body}\n")).expect("write dsh stub");
+    let mut permissions = fs::metadata(&stub).expect("stat dsh stub").permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&stub, permissions).expect("chmod dsh stub");
+
+    let mut cmd = command();
+    cmd.arg("run")
+        .arg(&project)
+        .arg(&task)
+        .env("HARNESS", "dsh")
+        .env("DEEPSEEK_API_KEY", "test-deepseek-key")
+        .env("PI_SESSION_MODE", "ephemeral")
+        .env("PI_TIMEOUT", timeout);
+    let current = std::env::var("PATH").unwrap_or_default();
+    cmd.env("PATH", format!("{}:{current}", bin.display()));
+    (run(cmd), project)
+}
+
+#[test]
+fn dsh_ready_probe_produces_artifacts_usage_and_cost() {
+    let root = TempRoot::new("dsh-ready");
+    let project = root.project("project");
+    let task = root.write("task.md", "say READY\n");
+    let stream = root.write("ready.jsonl", DSH_READY_STREAM);
+    let argv_log = root.path().join("argv");
+    let stdin_log = root.path().join("stdin");
+    let bin = root.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let stub = bin.join("dsh");
+    fs::write(
+        &stub,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >\"{}\"\ncat >\"{}\"\ncat \"{}\"\n",
+            argv_log.display(),
+            stdin_log.display(),
+            stream.display()
+        ),
+    )
+    .unwrap();
+    let mut permissions = fs::metadata(&stub).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&stub, permissions).unwrap();
+
+    let mut cmd = command();
+    cmd.arg("run")
+        .arg(&project)
+        .arg(&task)
+        .env("HARNESS", "dsh")
+        .env("DEEPSEEK_API_KEY", "test-deepseek-key")
+        .env("DSH_PERMISSION_MODE", "danger-full-access")
+        .env("PI_SESSION_MODE", "ephemeral")
+        .env("PI_TIMEOUT", "0");
+    let current = std::env::var("PATH").unwrap_or_default();
+    cmd.env("PATH", format!("{}:{current}", bin.display()));
+    let output = run(cmd);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+
+    let argv: Vec<String> = fs::read_to_string(&argv_log)
+        .expect("argv log")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        argv,
+        vec![
+            "--profile",
+            "headless",
+            "--json",
+            "--permission-mode",
+            "danger-full-access",
+            "-"
+        ]
+    );
+    assert_eq!(fs::read_to_string(&stdin_log).unwrap(), "say READY");
+    assert_eq!(
+        fs::read_to_string(one_log(&project, ".out")).unwrap(),
+        "READY\n"
+    );
+
+    let record = read_json(&one_log(&project, ".run.json"));
+    assert_eq!(record["model"], "deepseek-flash");
+    assert_eq!(record["session_id"], "session-a594b96f-abc6-41c2-aae4-f636c2f93a2d");
+    assert_eq!(record["exit"], 0);
+    assert_eq!(record["verdict"], 0);
+    assert_eq!(record["stop_reason"], "completed");
+    assert_eq!(record["turns"], 1);
+    assert_eq!(record["usage"]["input"], 6130);
+    assert_eq!(record["usage"]["output"], 22);
+    assert_eq!(record["usage"]["totalTokens"], 6152);
+    let cost = record["cost"].as_f64().expect("cost");
+    assert!((cost - 0.0018654).abs() < 1e-12, "cost {cost}");
+
+    let status = read_json(&one_log(&project, ".status.json"));
+    assert_eq!(status["phase"], "done");
+    assert_eq!(status["exit"], 0);
+    assert_eq!(status["usage"]["input"], 6130);
+    assert_no_lock(&project);
+}
+
+#[test]
+fn dsh_missing_api_key_is_exit_three_and_holds_no_lock() {
+    let root = TempRoot::new("dsh-key");
+    let project = root.project("project");
+    let task = root.write("task.md", "key task");
+
+    let mut cmd = command();
+    cmd.arg("run")
+        .arg(&project)
+        .arg(&task)
+        .env("HARNESS", "dsh")
+        .env("PI_SESSION_MODE", "ephemeral")
+        .env("PI_TIMEOUT", "0");
+    let output = run(cmd);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("HARNESS=dsh requires DEEPSEEK_API_KEY"),
+        "{}",
+        stderr(&output)
+    );
+    assert_no_lock(&project);
+}
+
+#[test]
+fn dsh_exit_code_mapping_covers_nonzero_and_final_reasons() {
+    let root = TempRoot::new("dsh-exits");
+
+    let (output, project) = run_dsh_stub(
+        &root,
+        "nonzero",
+        &format!("{}exit 1", sh_fixture(DSH_READY_STREAM)),
+        "0",
+    );
+    assert_eq!(output.status.code(), Some(6), "{}", stderr(&output));
+    assert!(stderr(&output).contains("dsh exited 1"), "{}", stderr(&output));
+    let record = read_json(&one_log(&project, ".run.json"));
+    assert_eq!(record["exit"], 1);
+    assert_eq!(record["verdict"], 0);
+    assert_no_lock(&project);
+
+    let (output, project) = run_dsh_stub(
+        &root,
+        "error-final",
+        &sh_fixture(concat!(
+            "{\"type\":\"final\",\"sessionId\":\"s\",\"reason\":{\"kind\":\"error\"},",
+            "\"text\":\"oops\"}\n"
+        )),
+        "0",
+    );
+    assert_eq!(output.status.code(), Some(6), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("did not finish with a completed final event"),
+        "{}",
+        stderr(&output)
+    );
+    let record = read_json(&one_log(&project, ".run.json"));
+    assert_eq!(record["verdict"], 6);
+    assert_eq!(record["stop_reason"], "error");
+
+    let (output, project) = run_dsh_stub(
+        &root,
+        "empty-final",
+        &sh_fixture(concat!(
+            "{\"type\":\"final\",\"sessionId\":\"s\",",
+            "\"reason\":{\"kind\":\"completed\"},\"text\":\"\"}\n"
+        )),
+        "0",
+    );
+    assert_eq!(output.status.code(), Some(7), "{}", stderr(&output));
+    assert!(stderr(&output).contains("no assistant text"), "{}", stderr(&output));
+    assert_eq!(
+        fs::read_to_string(one_log(&project, ".out")).unwrap(),
+        ""
+    );
+    assert_no_lock(&project);
+
+    let (output, project) = run_dsh_stub(
+        &root,
+        "aborted-final",
+        &sh_fixture(concat!(
+            "{\"type\":\"final\",\"sessionId\":\"s\",",
+            "\"reason\":{\"kind\":\"aborted\"},\"text\":\"partial\"}\n"
+        )),
+        "0",
+    );
+    assert_eq!(output.status.code(), Some(9), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("settled aborted=true"),
+        "{}",
+        stderr(&output)
+    );
+    let record = read_json(&one_log(&project, ".run.json"));
+    assert_eq!(record["verdict"], 9);
+    assert_eq!(record["aborted"], true);
+    assert_no_lock(&project);
+
+    let (output, project) = run_dsh_stub(&root, "timeout", "sleep 5", "1");
+    assert_eq!(output.status.code(), Some(5), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("timed out after 1s"),
+        "{}",
+        stderr(&output)
+    );
+    let record = read_json(&one_log(&project, ".run.json"));
+    assert_eq!(record["exit"], 124);
+    assert_no_lock(&project);
+}
