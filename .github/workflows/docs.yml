@@ -20,10 +20,11 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.ref_name }}
+      - name: Fetch repository tarball
+        run: |
+          curl -fsSL "https://github.com/${{ github.repository }}/archive/${{ github.sha }}.tar.gz" -o /tmp/repo.tar.gz
+          mkdir -p repo
+          tar -xzf /tmp/repo.tar.gz -C repo --strip-components=1
 
       - name: Set up pnpm
         uses: pnpm/action-setup@v4
@@ -36,15 +37,15 @@ jobs:
           node-version: '26'
 
       - name: Install docs dependencies
-        working-directory: docs
+        working-directory: repo/docs
         run: pnpm install --frozen-lockfile
 
       - name: Check documentation against source
-        working-directory: docs
+        working-directory: repo/docs
         run: python3 scripts/docs-check.py
 
       - name: Build docs site
-        working-directory: docs
+        working-directory: repo/docs
         run: pnpm build
 
       - name: Configure GitHub Pages
@@ -53,7 +54,7 @@ jobs:
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: docs/dist
+          path: repo/docs/dist
 
       - name: Deploy to GitHub Pages
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
