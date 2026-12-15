@@ -7,7 +7,7 @@ Status: deployed. The container `external-coder` has run `hermes-external-coder:
 ## Documentation
 
 The published documentation site is at
-[https://jasonswindle.github.io/hermes-external-coder/](https://jasonswindle.github.io/hermes-external-coder/).
+[https://jasonswindle.github.io/hermes-external-coder/](https://jasonswindle.github.io/hermes-external-coder/install/).
 Its source lives in this repository under [`docs/`](docs/) and is built with
 Astro and Starlight.
 
