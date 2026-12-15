@@ -17,6 +17,7 @@ import sys
 from pathlib import Path
 
 PAGES = [
+    "index.md",
     "install.md",
     "first-job.md",
     "configuration.md",
